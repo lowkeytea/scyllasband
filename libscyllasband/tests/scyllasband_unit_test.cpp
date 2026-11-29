@@ -1382,6 +1382,8 @@ bool close_to(const std::vector<float>& got, const std::vector<float>& want, dou
 // A v5_2 bundle against the Python runtime on the fake bundle of tests/test_v5_2.py (generate_fixtures.v5_2_cases): pitch per
 // block, the creak rule, the pitch a target keeps, what a decoder that takes pitch and noise is fed, and singing.
 void v5_2_suite(const Json& fixture) {
+    // The first block of a sung curve voiced from its first frame holds that frame.
+    expect(close_to(sung_block_f0({220.0f, 247.0f, 262.0f}), {220.0f, 226.47f, 239.95f, 250.66f, 258.17f, 262.0f}, 1e-4), "sung blocks: the ends are held");
     for (const Json& c : fixture.get("blocks").elements()) {
         const bool sung = c.get("rule").str() == "sung";
         const std::vector<float> got = sung ? sung_block_f0(floats(c.get("hz"))) : speech_block_f0(floats(c.get("hz")));
@@ -1665,6 +1667,9 @@ void v5_2_suite(const Json& fixture) {
     // The consonant fit and the beat shift against singing.consonant_fit and singing.beat_shift.
     {
         SingingControls controls;
+        controls.beat_margin = 3;
+        controls.fit_strip = unicode::decode(fixture.get("fits").get("strip").str());
+        controls.fit_vowels = unicode::decode(fixture.get("fits").get("vowels").str());
         for (const auto& [name, members] : fixture.get("fits").get("classes").items()) controls.consonant_classes.emplace_back(name, strings(members));
         for (const auto& [name, lengths] : fixture.get("fits").get("targets").items()) {
             controls.consonant_targets[name] = {static_cast<int>(lengths[0].integer()), static_cast<int>(lengths[1].integer()), static_cast<int>(lengths[2].integer())};
@@ -1674,7 +1679,7 @@ void v5_2_suite(const Json& fixture) {
             for (int64_t value : ints(c.get("durations"))) durations.push_back(static_cast<int>(value));
             for (int64_t value : ints(c.get("word_starts"))) starts.push_back(static_cast<int>(value));
             const std::vector<int> fitted = consonant_fit(strings(c.get("phones")), durations, starts, controls);
-            const std::vector<int> shifted = beat_shift(strings(c.get("phones")), fitted, 3);
+            const std::vector<int> shifted = beat_shift(strings(c.get("phones")), fitted, controls);
             expect(std::vector<int64_t>(fitted.begin(), fitted.end()) == ints(c.get("fitted")) && std::vector<int64_t>(shifted.begin(), shifted.end()) == ints(c.get("shifted")),
                    "consonant fit and beat shift on " + label(c.get("phones")));
         }

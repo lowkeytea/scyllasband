@@ -92,8 +92,9 @@ std::pair<std::vector<std::string>, std::vector<int>> word_layout(const std::vec
 std::vector<int> consonant_fit(const std::vector<std::string>& phones, const std::vector<int>& durations, const std::vector<int>& word_starts,
                                const SingingControls& controls);
 // Durations with every run of consonants that leads into a vowel moved earlier by its own length (singing.py beat_shift): the
-// frames come from the silence before it, or from a vowel that keeps at least `margin` frames, and go to the vowel after it.
-std::vector<int> beat_shift(const std::vector<std::string>& phones, const std::vector<int>& durations, int margin);
+// frames come from the silence before it, or from a vowel that keeps at least controls.beat_margin frames, and go to the vowel
+// after it.
+std::vector<int> beat_shift(const std::vector<std::string>& phones, const std::vector<int>& durations, const SingingControls& controls);
 
 // `notes` (the phrase's notes; v5_2 bundles): a word sung on several notes is timed one syllable per note where its vowel
 // groups match its notes (a run of vowel phones is a group; while there are fewer groups than notes the longest run of three

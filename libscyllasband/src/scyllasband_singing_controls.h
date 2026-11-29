@@ -46,8 +46,12 @@ struct SingingControls {
     bool consonant_fit = false;
     std::vector<std::pair<std::string, std::vector<std::string>>> consonant_classes;
     std::map<std::string, std::array<int, 3>> consonant_targets;
+    // consonant_fit.strip and vowel_first_chars, where the bundle lists them: the mark characters taken off a phone's ends,
+    // and the characters a vowel starts with (empty: the planner's own tables).
+    std::u32string fit_strip, fit_vowels;
     bool beat_shift = false;
     int beat_margin = 0;
+    std::string beat_silence = "<sil>";
     // Sung diction: phones sung in place of others, one for one, in sung lines only.
     std::vector<std::pair<std::string, std::string>> diction;
     bool guidance_enabled = true;        // false (singing.guidance_enabled): the bundle sings without guidance, one flow call a step

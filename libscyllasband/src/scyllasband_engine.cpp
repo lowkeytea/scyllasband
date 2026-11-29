@@ -314,10 +314,16 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
                 for (const auto& [name, phones] : fit.get("classes").items()) {
                     std::vector<std::string> members;
                     for (const Json& phone : phones.elements()) members.push_back(phone.str());
-                    singing_.consonant_classes.emplace_back(name, std::move(members));
+                    const std::string suffix = "_first_chars";   // a class may be written <class>_first_chars
+                    const bool suffixed = name.size() > suffix.size() && name.compare(name.size() - suffix.size(), suffix.size(), suffix) == 0;
+                    singing_.consonant_classes.emplace_back(suffixed ? name.substr(0, name.size() - suffix.size()) : name, std::move(members));
                 }
+                for (const Json& ch : fit.get("strip").elements()) singing_.fit_strip += unicode::decode(ch.str());
+                for (const Json& ch : fit.get("vowel_first_chars").elements()) singing_.fit_vowels += unicode::decode(ch.str());
                 for (const auto& [name, lengths] : fit.get("targets").items()) {
-                    if (lengths.size() != 3 || fit.get("classes").get(name).is_null()) {
+                    const bool listed = std::any_of(singing_.consonant_classes.begin(), singing_.consonant_classes.end(),
+                                                    [&](const auto& item) { return item.first == name; });
+                    if (lengths.size() != 3 || !listed) {
                         throw std::invalid_argument("This bundle's consonant fit must give [initial, medial, final] frames for classes it lists");
                     }
                     singing_.consonant_targets[name] = {static_cast<int>(lengths.elements()[0].integer()), static_cast<int>(lengths.elements()[1].integer()),
@@ -328,6 +334,7 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
             if (beat.is_object()) {
                 singing_.beat_shift = true;
                 singing_.beat_margin = static_cast<int>(beat.get("vowel_donor_margin_frames").integer(0));
+                singing_.beat_silence = beat.get("silence_token").str("<sil>");
             }
         }
     }

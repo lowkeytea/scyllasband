@@ -34,9 +34,10 @@ DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="st
                                    phrase_fade=dict(fade_seconds=0.03, silent_tail_seconds=0.01),
                                    gap_marks=dict(token="<nonverbal>", min_frames=15, after_first_word=True),
                                    diction=dict(substitute={"ɾ": "t"}),
-                                   consonant_fit=dict(classes=dict(stop=["b", "t"], fricative=["h"], liquid=["l", "w"]),
-                                                      targets=dict(stop=[4, 3, 3], fricative=[5, 4, 4], liquid=[4, 4, 5])),
-                                   beat_shift=dict(vowel_donor_margin_frames=3)))
+                                   consonant_fit=dict(classes=dict(stop_first_chars=["b", "t"], fricative=["h"], liquid=["l", "w"]),
+                                                      targets=dict(stop=[4, 3, 3], fricative=[5, 4, 4], liquid=[4, 4, 5]),
+                                                      strip=["ˈ", "ˌ", "ː"], vowel_first_chars=["a", "o", "ə"]),
+                                   beat_shift=dict(vowel_donor_margin_frames=3, silence_token="<sil>")))
 DECODERS = dict(pulse=dict(component="vocoder", default=True, inputs=list(VOCODER_INPUTS_V5_2), samples_per_frame=HOP,
                            output_samples="latent_frames * 512",
                            f0=dict(speech=dict(reference_hz=100.0, scale=6.0, center=10.0),
@@ -148,6 +149,10 @@ class BlockPitchTest(unittest.TestCase):
         # Ends are held, and a curve with nothing voiced stays zero.
         np.testing.assert_allclose(sung_block_f0(np.asarray([0.0, 300.0, 0.0], np.float32)), [300.0] * 6, rtol=1e-6)
         np.testing.assert_allclose(sung_block_f0(np.asarray([200.0, 400.0], np.float32)), [200.0, 200.0 * 2 ** 0.25, 200.0 * 2 ** 0.75, 400.0], rtol=1e-5)
+        # A curve voiced from its first frame: the first block holds that frame (220 Hz), the last block the last one.
+        held = sung_block_f0(np.asarray([220.0, 247.0, 262.0], np.float32))
+        self.assertAlmostEqual(float(held[0]), 220.0, places=3)
+        np.testing.assert_allclose(held[1:], [226.47, 239.95, 250.66, 258.17, 262.0], rtol=1e-4)
         self.assertFalse(sung_block_f0(np.zeros(4, np.float32)).any())
 
     def test_the_engine_gives_pitch_per_latent_frame(self):
@@ -499,7 +504,8 @@ class SingingV52Test(unittest.TestCase):
         for mine, plain in zip(both.phrases, neither.phrases):
             bare = [(p, d) for p, d in zip(plain.sentence.phones, plain.durations) if p != "<nonverbal>"]
             starts = [i + 1 for i, (p, _) in enumerate(bare[:-1]) if p == "<sil>" and i]
-            want = beat_shift([p for p, _ in bare], consonant_fit([p for p, _ in bare], [d for _, d in bare], starts, **rules["fit"]), rules["beat"])
+            want = beat_shift([p for p, _ in bare], consonant_fit([p for p, _ in bare], [d for _, d in bare], starts, **rules["fit"]), **rules["beat"])
+            self.assertEqual((rules["fit"]["classes"]["stop"], rules["fit"]["strip"], rules["beat"]["margin"]), (["b", "t"], "ˈˌː", 3))
             self.assertEqual([d for p, d in zip(mine.sentence.phones, mine.durations) if p != "<nonverbal>"], want)
             self.assertEqual(mine.frames, plain.frames)
         self.assertNotEqual([p.durations for p in both.phrases], [p.durations for p in neither.phrases])
