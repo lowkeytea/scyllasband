@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import numpy as np
 
@@ -285,6 +287,43 @@ class SpeechV52Test(unittest.TestCase):
         np.testing.assert_allclose(events[1].audio[-fade:], tail[-fade:] * ramp, rtol=1e-5, atol=1e-7)   # the passage's end fades out
         self.assertEqual(sum(e.audio.size for e in events), sum(e.metadata["latent_frames"] for e in events) * HOP)
         self.assertIsNone(JoinBlend.for_engine(_v5_engine()))   # a decoder that takes no pitch is not blended
+
+    def test_a_windowed_decoder_runs_one_bucket_and_carries_the_phase(self):
+        rng = np.random.default_rng(3)
+        latents, left = rng.standard_normal((24, 12)).astype(np.float32), rng.standard_normal((24, 2)).astype(np.float32)
+        pitch, left_pitch = (120 * 2 ** rng.uniform(0, 1.5, (2, 12))).astype(np.float32)[0], (120 * 2 ** rng.uniform(0, 1.5, 2)).astype(np.float32)
+        args = dict(voice="scylla", language="en_us", left=left, pitch=pitch, left_pitch=left_pitch, lead=300)
+        whole = _engine()
+        lead, audio = whole.decode_with_lead(latents, rng=np.random.default_rng(5), **args)
+        with mock.patch.dict(os.environ, {"SCYLLASBAND_DECODER_WINDOW": "pulse=8:2"}):
+            windowed = _engine()
+        self.assertEqual(windowed.decoder_windows, {"pulse": (8, 2)})
+        window_lead, window_audio = windowed.decode_with_lead(latents, rng=np.random.default_rng(5), **args)
+        calls = _calls(windowed, "vocoder")
+        self.assertTrue(len(calls) > 1 and all(c["latents"].shape[-1] == 8 for c in calls))   # one bucket graph, any length
+        np.testing.assert_array_equal(window_audio, audio)     # the fake decoder is sample-local: the same samples, cut and joined
+        np.testing.assert_array_equal(window_lead, lead)
+        # The harmonic phase each window's graph accumulates (its first block from carried_phase_block) is the whole
+        # sequence's from the window's third block on.
+        step = HOP / 4 / 24000
+
+        def phase(blocks):   # the pulse decoder's start phase per block, in cycles
+            edged = np.concatenate([blocks[:1], blocks, blocks[-1:]]).astype(np.float64)
+            increments = (edged[:-1] + edged[1:]) * step
+            increments -= np.floor(increments)
+            s = np.cumsum(increments) - increments - blocks[0] * step
+            return s - np.floor(s)
+        sequence = _calls(whole, "vocoder")[-1]["f0"][0, :2 * 14]
+        carried = 0
+        for call in calls:
+            valid = int(call["latent_mask"].sum())
+            blocks = call["f0"][0, :2 * valid]
+            first = next(b for b in range(0, 2 * 14 - 2 * valid + 1, 2) if np.array_equal(blocks[1:], sequence[b + 1:b + 2 * valid]))
+            if first:
+                gap = phase(blocks)[2:2 * valid] - phase(sequence)[first + 2:first + 2 * valid]   # (the last boundary is the window's edge)
+                self.assertTrue(np.all(np.abs(gap - np.round(gap)) < 1e-6))
+                carried += 1
+        self.assertGreater(carried, 0)
 
     def test_a_join_without_the_render_fades_out(self):
         blend = JoinBlend(4, 2)

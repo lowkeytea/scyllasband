@@ -910,6 +910,32 @@ def v5_2_cases(rng: random.Random) -> dict:
         fitted = singing.consonant_fit(phones, durations, starts, fit_classes, fit_targets, strip=fit_strip, vowels=frozenset(fit_vowels))
         fits.append(dict(phones=phones, durations=durations, word_starts=starts, fitted=fitted,
                          shifted=singing.beat_shift(phones, fitted, 3, strip=fit_strip, vowels=frozenset(fit_vowels))))
+    # engine.carried_phase_block over random block pitch; a decode through the decoder's window (8 frames, 2 of context): the
+    # graph, the pitch each call is fed, and the audio's blocks (zero noise on the C++ side: each sample is its block / 1000).
+    from scyllasband.engine import carried_phase_block
+    phase_blocks = []
+    for _ in range(40):
+        count = rng.randint(6, 60)
+        blocks_hz = (100.0 * 2.0 ** rng_array(rng, count, 0.0, 2.5)).astype(np.float32)
+        block = rng.randrange(0, count - 2)
+        step = rng.choice([512 / 4 / 24000, 256 / 4 / 24000])
+        phase_blocks.append(dict(blocks=numbers(blocks_hz), block=block, step=step, expected=carried_phase_block(blocks_hz, block, step)))
+
+    def with_window(manifest):
+        manifest["controls"]["decoders"]["pulse"]["window"] = dict(frames=8, context=2)
+    windowed = engine_of("windowed", mutate=with_window, **fakes.WIDE)
+    frames, left = 12, 4
+    hz = (100.0 * 2.0 ** rng_array(rng, frames, 0.0, 2.0)).astype(np.float32)
+    left_hz = (100.0 * 2.0 ** rng_array(rng, left, 0.0, 2.0)).astype(np.float32)
+    windowed._fake.calls.clear()
+    window_lead, window_audio = windowed.decode_with_lead(np.full((24, frames), 0.5, np.float32), voice="scylla", language="en_us",
+                                                          left=np.full((24, left), 0.25, np.float32), pitch=hz, left_pitch=left_hz,
+                                                          rng=np.random.default_rng(0), lead=700)
+    window_calls = [c for c in windowed._fake.calls if c["name"].startswith("vocoder")]
+    joined_blocks = speech_block_f0(np.concatenate([left_hz, hz]))
+    windowed_case = dict(frames=frames, left=left, pitch=numbers(hz), left_pitch=numbers(left_hz), lead=700, lead_samples=int(window_lead.size),
+                         graph=window_calls[0]["name"], calls=[numbers(c["f0"][0]) for c in window_calls], samples=int(window_audio.size),
+                         blocks=numbers(joined_blocks[2 * left:]))
     # streaming.JoinBlend over random targets: what each one plays and carries over, then the passage's end.
     from scyllasband.streaming import JoinBlend
     joins = []
@@ -928,7 +954,7 @@ def v5_2_cases(rng: random.Random) -> dict:
     stream_frames = [event.metadata["latent_frames"] for event in synthesize_plan_stream(engine, plan, StreamOptions(steps=1, seed=3))
                      if event.type == "audio_chunk"]
     return dict(blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
-                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, joins=joins, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, strip=fit_strip, vowels=fit_vowels, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
+                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, joins=joins, phase_blocks=phase_blocks, windowed=windowed_case, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, strip=fit_strip, vowels=fit_vowels, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
                 stream=dict(records=stream_records, frames=stream_frames))
 
 

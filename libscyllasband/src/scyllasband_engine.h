@@ -106,6 +106,13 @@ struct EdgeSilence {
 std::pair<int64_t, int64_t> edge_silence(std::vector<float>& audio, const std::vector<std::string>& phones, const std::vector<int>& durations,
                                          bool lead, bool tail, int64_t ramp, int64_t hop);
 
+// The pitch to give the first block of a decoder window that starts at `block` of a sequence's block pitch `blocks` (Hz), so
+// that a decoder taking pitch and noise continues the whole sequence's harmonic phase from the window's third block on
+// (engine.py carried_phase_block). The decoder accumulates its fundamental's phase over the blocks, each adding (its pitch +
+// the next block's) * `step` (half a block's samples / the sample rate, mod 1); a window's first block enters every later
+// block's phase as 2 * pitch * `step`, and sits in the window's context, which is not kept.
+float carried_phase_block(const std::vector<float>& blocks, std::size_t block, double step);
+
 // Applies the rule to one sampled contour [2, frames] (pitch line, voicing channel; row-major), before any pitch shift.
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
                        const CreakRule& rule, double scale, double center, double voiced_threshold);
@@ -351,6 +358,8 @@ private:
     std::pair<int64_t, std::string> decoder_bucket(const std::string& decoder, int64_t frames) const;
     // decode() for a decoder with a window: fixed windows through one bucket graph, hard cuts between the frames each keeps.
     std::vector<float> decode_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
+    // decode_pitched through the window's one bucket graph (engine.py _decode_pitched_windowed).
+    std::vector<float> decode_pitched_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     // The delivery graph inputs for a target: none set when it has fewer than min_spoken_phones spoken phones.
     void target_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
     // The duration graph's delivery for a target: target_delivery, with the pace slot absent when the pace is 0 and the

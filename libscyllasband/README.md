@@ -165,6 +165,15 @@ Where a bundle declares `controls.delivery.duration_pace_default` with mode `abs
 graph as an absent pace slot, while the pitch and flow graphs take the delivery unchanged.
 `scyllasband/contract.py` describes each key. Bundles under the earlier contracts are read and rendered as before.
 
+A decoder that takes pitch and noise can also decode in windows (`controls.decoders.<name>.window`, as for BigVGAN
+under Singing below). The sequence's noise is drawn once and each window gets its slice. The decoder accumulates its
+harmonic phase from the start of each call, so each window's first block of pitch, which lies in the window's context and
+is not kept, is set to carry the sequence's phase in (`carried_phase_block`); the cuts are then continuous. The decoder's
+latent front normalizes over the frames of each call, so windows render within about 50 dB of one whole decode on speech
+(log-mel distance 0.002). With a 256-frame window and 16 frames of context, the 71 s example song keeps one decoder graph
+instead of one per bucket: on a Mac it peaks at 428 MB instead of 661 MB with Core ML on the GPU (5 % slower), and speech
+at 376 MB instead of 454 MB.
+
 A decoder that takes pitch and noise renders the last ~20 ms of every decode with a burst of noise, while the same
 samples decoded with frames after them are clean. Speech targets are joined around it: the last 40 ms of each target are
 held back, the next target's decode renders them again as the end of its left context, the held samples cross into that
@@ -227,7 +236,8 @@ instead, with `context` frames of overlap either side of each cut: `controls.dec
 example song then peaks at 1.5 GB instead of 3.7 GB on a Galaxy Z Fold 8 (3 % slower) and at 1.0 GB instead of 3.5 GB on a
 Mac (7 % slower), with audio within 68 dB of whole-phrase decoding (16 frames of overlap is enough; 8 leaves audible
 joins). A phrase shorter than the window is padded to it: a 3.6 s phrase (176 frames) takes 36 % longer in a 256-frame
-window than in its own 192-frame bucket. Only a decoder whose output is whole frames (BigVGAN) can window. A windowed
+window than in its own 192-frame bucket. Only a decoder whose output is whole frames (BigVGAN, or a decoder that takes
+pitch and noise; not Vocos) can window. A windowed
 decoder decodes any length, so a bundle may carry it at the window's bucket only (its phrase limit is then the flow's):
 the LiteRT bundle's BigVGAN as the one 256-frame signature peaks at 1.4 GB on the Fold for the same song, at the same
 speed. FP16 BigVGAN weights halve the download but cost memory on LiteRT's CPU path: XNNPACK expands them to FP32 when

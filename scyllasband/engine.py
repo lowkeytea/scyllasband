@@ -110,6 +110,25 @@ def sung_block_f0(latent_hz: np.ndarray) -> np.ndarray:
     return out
 
 
+def carried_phase_block(blocks: np.ndarray, block: int, step: float) -> float:
+    """The pitch to give the first block of a window that starts at ``block`` of a sequence's block pitch ``blocks`` (Hz),
+    so that the decoder's harmonic phase continues the whole sequence's from the window's third block on.
+
+    A decoder that takes pitch and noise accumulates its fundamental's phase in cycles over the blocks: each block adds
+    (its pitch + the next block's) * ``step`` (half a block's samples / the sample rate, mod 1), from the first block's
+    pitch repeated before it, less the first block's pitch * ``step``. A window therefore starts its phase over. Its first
+    block's pitch ``x`` enters every later block's phase as 2 * ``x`` * ``step``, so ``x`` is chosen (the value nearest that
+    block's own pitch) to make that term the whole sequence's phase there. The first block sits in the window's context,
+    which is not kept."""
+    f = np.asarray(blocks, np.float64).reshape(-1)
+    edged = np.concatenate([f[:1], f, f[-1:]])
+    increments = (edged[:-1] + edged[1:]) * step
+    increments -= np.floor(increments)
+    wanted = float((increments[:block + 2].sum() - f[0] * step - f[block + 1] * step) % 1.0)
+    turns = round(float(f[block]) * 2.0 * step - wanted)
+    return (wanted + turns) / (2.0 * step)
+
+
 def edge_silence(audio: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, lead: bool, tail: bool, ramp: int,
                  hop: int = LATENT_HOP) -> tuple[np.ndarray, int, int]:
     """The edge-silence rule (``controls.edge_silence``) on the audio of one target with its phones and their frames. The
@@ -587,7 +606,8 @@ class Engine:
         """Decoders that decode in fixed windows through one bucket graph, as libscyllasband does: {name: (the window's
         bucket in frames, frames of context either side of each cut)}, from ``controls.decoders.<name>.window`` {frames,
         context} or SCYLLASBAND_DECODER_WINDOW ("bigvgan=256:16"; "bigvgan=0" turns it off). A windowed decoder decodes any
-        length, so a bundle may carry it at the window's bucket only."""
+        length, so a bundle may carry it at the window's bucket only. A decoder that takes pitch and noise keeps one noise
+        draw for the whole sequence and carries its harmonic phase into each window (carried_phase_block)."""
         requested = {name: (int((spec.get("window") or {}).get("frames", 0)), int((spec.get("window") or {}).get("context", 0)))
                      for name, spec in self.decoders.items()}
         for entry in filter(None, os.environ.get("SCYLLASBAND_DECODER_WINDOW", "").split(",")):
@@ -602,8 +622,6 @@ class Engine:
                 continue
             if self.decoder_rule(name)[1] != 0:
                 raise ValueError(f"The {name} decoder cannot decode in windows (its output is not whole frames)")
-            if self.decoder_takes_pitch(name):
-                raise ValueError(f"The {name} decoder cannot decode in windows (it takes pitch and noise for the whole decode)")
             graphs = self.decoder_graphs.get(name) or {}
             if graphs:
                 frames = self.decoder_bucket(name, min(frames, max(graphs)))[0]
@@ -1060,6 +1078,11 @@ class Engine:
             pitch = np.asarray(pitch, np.float32).reshape(-1)
             context_pitch = np.zeros(0, np.float32) if not context.shape[-1] else np.asarray(left_pitch, np.float32).reshape(-1)
         none = np.zeros(0, np.float32)
+        if decoder in self.decoder_windows and pitched:
+            context = context[:, context.shape[-1] - min(self.decode_context, context.shape[-1]):]
+            return self._decode_pitched_windowed(np.concatenate([context, latents], -1),
+                                                 np.concatenate([context_pitch[context_pitch.size - context.shape[-1]:], pitch]),
+                                                 context.shape[-1], decoder=decoder, sung=sung, rng=rng, lead=lead)
         if decoder in self.decoder_windows:
             return none, self._decode_windowed(latents, context, decoder=decoder, voice=voice, language=language)
         graphs = self.decoder_graphs.get(decoder) or {}
@@ -1113,6 +1136,46 @@ class Engine:
         before = np.clip(audio[start - min(max(int(lead), 0), start):start], -1.0, 1.0)
         audio = audio[start:start + length]
         return before, np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
+
+    def _decode_pitched_windowed(self, joined: np.ndarray, joined_pitch: np.ndarray, context: int, *, decoder: str, sung: bool,
+                                 rng: np.random.Generator | None, lead: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """_decode_pitched through the window's one bucket graph (libscyllasband's Engine::decode_pitched_windowed): the
+        sequence (``context`` frames of left context, then the target) is decoded ``window`` frames at a time as
+        _decode_windowed cuts it, from one noise draw for the whole sequence and its block pitch, each window's first block
+        set by carried_phase_block so the harmonic phase runs on across the cuts."""
+        window_frames, overlap = self.decoder_windows[decoder]
+        window, graph = self.decoder_bucket(decoder, window_frames)
+        per_frame, _ = self.decoder_rule(decoder)
+        count = joined.shape[-1]
+        blocks = (sung_block_f0(joined_pitch) if sung else speech_block_f0(joined_pitch)).astype(np.float32)
+        rng = rng if rng is not None else np.random.default_rng()
+        noise = rng.standard_normal(count * per_frame).astype(np.float32)   # the draw one whole decode takes
+        step = per_frame / 4 / float(self.manifest["audio"]["sample_rate"])   # half a block of samples, in seconds
+        before = min(context, -(-max(int(lead), 0) // per_frame))            # context frames kept for the lead audio
+        begin = context - before
+        out = np.zeros((count - begin) * per_frame, np.float32)
+        start = begin
+        while start < count:
+            first = max(0, min(start - overlap, count - window))
+            last = min(count, first + window)
+            keep = count if last == count else last - overlap
+            valid = last - first
+            latents = np.zeros((1, self.latent_dim, window), np.float32)
+            latents[0, :, :valid] = joined[:, first:last]
+            f0 = np.full((1, 2 * window), blocks[2 * last - 1], np.float32)
+            f0[0, :2 * valid] = blocks[2 * first:2 * last]
+            if first > 0:
+                f0[0, 0] = carried_phase_block(blocks, 2 * first, step)
+            piece_noise = np.zeros((1, window * per_frame), np.float32)
+            piece_noise[0, :valid * per_frame] = noise[first * per_frame:last * per_frame]
+            audio = np.asarray(self._run(graph, latents=latents, latent_mask=_pad([True] * valid, window, False), f0=f0, noise=piece_noise),
+                               np.float32).reshape(-1)
+            piece = audio[(start - first) * per_frame:(keep - first) * per_frame]
+            out[(start - begin) * per_frame:(start - begin) * per_frame + piece.size] = piece
+            start = keep
+        out = np.clip(out, -1.0, 1.0)
+        split = before * per_frame
+        return out[split - min(max(int(lead), 0), split):split], out[split:]
 
     def _decode_windowed(self, latents: np.ndarray, context: np.ndarray, *, decoder: str, voice: str, language: str) -> np.ndarray:
         """decode() through the window's one bucket graph (libscyllasband's Engine::decode_windowed): the sequence (up to

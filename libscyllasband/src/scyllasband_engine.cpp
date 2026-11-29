@@ -806,7 +806,6 @@ void Engine::load_decoder_windows(const Json& declared) {
         }
         // Windows stitch whole frames, so only a decoder that returns frames * hop samples can window (BigVGAN, not Vocos).
         if (decoder.short_samples != 0) throw std::invalid_argument("The " + name + " decoder cannot decode in windows (its output is not whole frames)");
-        if (decoder.takes_pitch) throw std::invalid_argument("The " + name + " decoder cannot decode in windows (it takes pitch and noise for the whole decode)");
         const std::vector<std::pair<int64_t, std::string>>& graphs = decoder_graphs_[name];
         if (!graphs.empty()) decoder.window_frames = decoder_bucket(name, std::min(decoder.window_frames, graphs.back().first)).first;
         if (decoder.window_context < 0 || 2 * decoder.window_context >= decoder.window_frames) {
@@ -1541,6 +1540,7 @@ std::vector<float> Engine::decode_pitched(const std::vector<float>& latents, int
     if (left_frames > 0 && (!request.left_pitch || static_cast<int64_t>(request.left_pitch->size()) != left_frames)) {
         throw std::invalid_argument("The " + spec.name + " decoder needs the pitch of its left context frames");
     }
+    if (spec.window_frames > 0) return decode_pitched_windowed(latents, frames, request, spec);
     const std::vector<std::pair<int64_t, std::string>>& graphs = decoder_graphs_.at(spec.name);
     const int64_t max_frames = graphs.empty() ? buckets_.back().frames : graphs.back().first;
     if (frames > max_frames) {
@@ -1593,6 +1593,94 @@ std::vector<float> Engine::decode_pitched(const std::vector<float>& latents, int
     std::vector<float> out(count, 0.0f);
     for (std::size_t i = 0; i < count && start + i < audio.values.size(); ++i) out[i] = std::clamp(audio.values[start + i], -1.0f, 1.0f);
     return out;
+}
+
+float carried_phase_block(const std::vector<float>& blocks, std::size_t block, double step) {
+    const std::size_t n = blocks.size();
+    double wanted = 0.0;
+    for (std::size_t i = 0; i < block + 2; ++i) {   // the phase increments before block + 2, each mod 1 (as the graph adds them)
+        const double a = i == 0 ? blocks[0] : blocks[i - 1], b = i < n ? blocks[i] : blocks[n - 1];
+        const double increment = (a + b) * step;
+        wanted += increment - std::floor(increment);
+    }
+    wanted -= (static_cast<double>(blocks[0]) + static_cast<double>(blocks[block + 1])) * step;
+    wanted -= std::floor(wanted);
+    const double turns = std::round(static_cast<double>(blocks[block]) * 2.0 * step - wanted);
+    return static_cast<float>((wanted + turns) / (2.0 * step));
+}
+
+std::vector<float> Engine::decode_pitched_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request,
+                                                   const DecoderSpec& spec) {
+    const auto [window, component] = decoder_bucket(spec.name, spec.window_frames);
+    const int64_t overlap = spec.window_context;
+    // The sequence: up to decode_context frames of left context, then the target, with its pitch curve and one noise draw for
+    // the whole of it (the draw one whole decode takes); windows are cut as decode_windowed cuts them, and each window's first
+    // block of pitch carries the harmonic phase in (carried_phase_block).
+    const int64_t left_frames = request.left ? request.left_frames : 0;
+    const int64_t context = std::min<int64_t>(left_frames, decode_context_);
+    const int64_t total = context + frames;
+    const std::size_t D = static_cast<std::size_t>(latent_dim_), T = static_cast<std::size_t>(total), Wf = static_cast<std::size_t>(window);
+    const std::size_t hop = static_cast<std::size_t>(spec.samples_per_frame);
+    std::vector<float> sequence(D * T);
+    for (std::size_t d = 0; d < D; ++d) {
+        for (int64_t t = 0; t < context; ++t) {
+            sequence[d * T + static_cast<std::size_t>(t)] =
+                (*request.left)[d * static_cast<std::size_t>(left_frames) + static_cast<std::size_t>(left_frames - context + t)];
+        }
+        std::copy_n(latents.begin() + static_cast<std::ptrdiff_t>(d * static_cast<std::size_t>(frames)), static_cast<std::size_t>(frames),
+                    sequence.begin() + static_cast<std::ptrdiff_t>(d * T + static_cast<std::size_t>(context)));
+    }
+    std::vector<float> curve;
+    curve.reserve(T);
+    for (int64_t t = left_frames - context; t < left_frames; ++t) curve.push_back((*request.left_pitch)[static_cast<std::size_t>(t)]);
+    curve.insert(curve.end(), request.pitch->begin(), request.pitch->end());
+    const std::vector<float> blocks = request.sung ? sung_block_f0(curve) : speech_block_f0(curve);
+    std::vector<float> noise(T * hop, 0.0f);
+    const int64_t samples = static_cast<int64_t>(T * hop);
+    if (decoder_noise_) {
+        decoder_noise_(request.chunk_index, request.seed.value_or(0), request.seed.has_value(), samples, noise.data());
+    } else {
+        std::random_device entropy;
+        const uint64_t seed = request.noise_seed ? *request.noise_seed : (static_cast<uint64_t>(entropy()) << 32) ^ entropy();
+        gaussian_noise(seed ^ kDecoderNoiseSalt, samples, 1.0f, noise.data());
+    }
+    const double step = static_cast<double>(hop) / 4.0 / static_cast<double>(sample_rate_);   // half a block of samples, in seconds
+    const int64_t lead = std::max<int64_t>(request.lead_out ? request.lead_samples : 0, 0);
+    const int64_t before = std::min<int64_t>(context, (lead + static_cast<int64_t>(hop) - 1) / static_cast<int64_t>(hop));
+    const int64_t begin = context - before;
+    std::vector<float> out(static_cast<std::size_t>(total - begin) * hop, 0.0f), padded(D * Wf), f0(2 * Wf), window_noise(Wf * hop);
+    std::vector<uint8_t> mask(Wf);
+    for (int64_t start = begin; start < total;) {
+        const int64_t from = std::max<int64_t>(0, std::min(start - overlap, total - window));
+        const int64_t to = std::min(total, from + window);
+        const int64_t keep = to == total ? total : to - overlap;  // > start: window > 2 * context (load_decoder_windows)
+        const std::size_t valid = static_cast<std::size_t>(to - from);
+        std::fill(padded.begin(), padded.end(), 0.0f);
+        for (std::size_t d = 0; d < D; ++d) {
+            std::copy_n(sequence.begin() + static_cast<std::ptrdiff_t>(d * T + static_cast<std::size_t>(from)), valid,
+                        padded.begin() + static_cast<std::ptrdiff_t>(d * Wf));
+        }
+        std::fill(mask.begin(), mask.end(), uint8_t{0});
+        std::fill_n(mask.begin(), valid, uint8_t{1});
+        std::fill(f0.begin(), f0.end(), blocks[2 * static_cast<std::size_t>(to) - 1]);
+        std::copy_n(blocks.begin() + static_cast<std::ptrdiff_t>(2 * from), 2 * valid, f0.begin());
+        if (from > 0) f0[0] = carried_phase_block(blocks, 2 * static_cast<std::size_t>(from), step);
+        std::fill(window_noise.begin(), window_noise.end(), 0.0f);
+        std::copy_n(noise.begin() + static_cast<std::ptrdiff_t>(static_cast<std::size_t>(from) * hop), valid * hop, window_noise.begin());
+        GraphOutput audio = run(component, {view(DType::f32, {1, latent_dim_, window}, padded.data()), view(DType::b8, {1, window}, mask.data()),
+                                            view(DType::f32, {1, 2 * window}, f0.data()),
+                                            view(DType::f32, {1, static_cast<int64_t>(Wf * hop)}, window_noise.data())});
+        const std::size_t first = static_cast<std::size_t>(start - from) * hop, last = static_cast<std::size_t>(keep - from) * hop;
+        const std::size_t at = static_cast<std::size_t>(start - begin) * hop;
+        for (std::size_t i = first; i < last && i < audio.values.size(); ++i) out[at + i - first] = std::clamp(audio.values[i], -1.0f, 1.0f);
+        start = keep;
+    }
+    const std::size_t split = static_cast<std::size_t>(before) * hop;
+    if (request.lead_out) {
+        const std::size_t taken = std::min(static_cast<std::size_t>(lead), split);
+        request.lead_out->assign(out.begin() + static_cast<std::ptrdiff_t>(split - taken), out.begin() + static_cast<std::ptrdiff_t>(split));
+    }
+    return std::vector<float>(out.begin() + static_cast<std::ptrdiff_t>(split), out.end());
 }
 
 std::vector<float> Engine::decode_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec) {

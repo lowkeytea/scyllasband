@@ -197,6 +197,7 @@ struct FakeCall {
     bool pace_present = false;
     float identity = 0.0f;
     bool contour_zero = false;  // v5_2 flow calls: the contour input was all zero
+    std::vector<float> f0;      // decoder calls that take pitch: the block pitch fed
 };
 
 class FakeGraph : public Graph {
@@ -239,6 +240,10 @@ public:
                 for (int64_t dim : melody.shape) values *= static_cast<std::size_t>(dim);
                 const float* data = static_cast<const float*>(melody.data);
                 call.melody_zero = std::all_of(data, data + values, [](float v) { return v == 0.0f; });
+            }
+            if (name_.rfind("vocoder", 0) == 0 && inputs.size() == 4) {
+                const float* f0 = static_cast<const float*>(inputs[2].data);
+                call.f0.assign(f0, f0 + 2 * first.shape.back());
             }
             log_->push_back(call);
         }
@@ -1612,6 +1617,47 @@ void v5_2_suite(const Json& fixture) {
                    close_to(faded, floats(c.get("expected")), 1e-6),
                "edge silence on " + label(c.get("phones")));
     }
+    // carried_phase_block against engine.py's, and a decode through a decoder window: one bucket graph, the pitch each window
+    // is fed (its first block carrying the phase in), and the same samples as one whole decode.
+    for (const Json& c : fixture.get("phase_blocks").elements()) {
+        const float got = carried_phase_block(floats(c.get("blocks")), static_cast<std::size_t>(c.get("block").integer()), c.get("step").num());
+        expect(std::fabs(got - c.get("expected").num()) <= 1e-4 * std::max(1.0, std::fabs(c.get("expected").num())),
+               "carried phase block " + std::to_string(c.get("block").integer()) + ": " + std::to_string(got) + " vs " + std::to_string(c.get("expected").num()));
+    }
+    {
+        const Json& c = fixture.get("windowed");
+        std::vector<FakeCall> calls;
+        auto windowed = open("windowed", &calls);
+        windowed->set_decoder_noise([](int, uint64_t, bool, int64_t samples, float* out) { std::fill_n(out, samples, 0.0f); });
+        const int64_t frames = c.get("frames").integer(), left = c.get("left").integer();
+        const std::vector<float> latents(24 * static_cast<std::size_t>(frames), 0.5f), context(24 * static_cast<std::size_t>(left), 0.25f);
+        const std::vector<float> pitch = floats(c.get("pitch")), left_pitch = floats(c.get("left_pitch"));
+        DecodeRequest request;
+        request.voice = "scylla";
+        request.language = "en_us";
+        request.left = &context;
+        request.left_frames = left;
+        request.pitch = &pitch;
+        request.left_pitch = &left_pitch;
+        std::vector<float> lead;
+        request.lead_samples = c.get("lead").integer();
+        request.lead_out = &lead;
+        const std::vector<float> audio = windowed->decode(latents, frames, request);
+        std::vector<std::vector<float>> fed;
+        bool one_bucket = true;
+        for (const FakeCall& call : calls) {
+            if (call.name.rfind("vocoder", 0) != 0) continue;
+            one_bucket = one_bucket && call.name == c.get("graph").str();
+            fed.push_back(call.f0);
+        }
+        bool same = one_bucket && fed.size() == c.get("calls").size() && static_cast<int64_t>(audio.size()) == c.get("samples").integer() &&
+                    static_cast<int64_t>(lead.size()) == c.get("lead_samples").integer();
+        for (std::size_t i = 0; same && i < fed.size(); ++i) same = close_to(fed[i], floats(c.get("calls")[i]), 1e-5);
+        std::vector<float> blocks;
+        for (std::size_t i = 0; i + 255 < audio.size(); i += 256) blocks.push_back(audio[i] * 1000.0f);
+        expect(same && close_to(blocks, floats(c.get("blocks")), 1e-5), "a decode through the decoder's window");
+    }
+
     // JoinBlend against streaming.py's: what each target plays and carries over, then the passage's end.
     for (const Json& c : fixture.get("joins").elements()) {
         JoinBlend blend(c.get("hold").integer(), c.get("fade").integer());
