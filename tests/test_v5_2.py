@@ -1,0 +1,369 @@
+"""v5_2 bundle tests on a fake bundle: the contract, the decoder's pitch and noise inputs, the creak rule and singing."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+import numpy as np
+
+from scyllasband.cli import build_parser
+from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
+                                  VOCODER_INPUTS_V5_2, validate_bundle_layout, vector_inputs)
+from scyllasband.engine import Engine, Sentence, creak_trim, speech_block_f0, sung_block_f0
+from scyllasband.planner import plan_records, records_from_text
+from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
+from scyllasband.singing import plan_song, sing, singing_styles
+from scyllasband.streaming import StreamOptions, synthesize_plan_stream
+from test_runtime import _FakeGraphs
+from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle
+
+HOP = 512
+DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="style_id", ids=dict(spoken=0, sung=1), default="spoken",
+                      aliases=dict(pop="sung", ballad="sung", rock="sung"), duration_styles_trained=["spoken"],
+                      pitch_styles_trained=["spoken"], controls_absent=dict(styles=[]),
+                      singing=dict(modes=["sung"], decoder="pulse", guidance=1.0, guidance_enabled=False, guidance_steps="none",
+                                   sampler="heun", steps=2, register_floor=None))
+DECODERS = dict(pulse=dict(component="vocoder", default=True, inputs=list(VOCODER_INPUTS_V5_2), samples_per_frame=HOP,
+                           output_samples="latent_frames * 512",
+                           f0=dict(speech=dict(reference_hz=100.0, scale=6.0, center=10.0),
+                                   sung=dict(reference_hz=440.0, pitch_scale=24.0, midi_center=60.0))))
+# The fake phones a, o, l and w count as vowels and sonorants; b and h do not.
+CREAK_RULE = dict(default=True, target=0.1, min_median_st=7.0, sonorant_chars="aolw", styles=["spoken"])
+
+
+def _v5_2_bundle(root: Path, *, creak: dict | None = CREAK_RULE, mutate=None, **controls) -> Path:
+    """The fake v5 bundle under the v5_2 contract: the flow takes the contour, the vocoder graphs pitch and noise, one
+    decoder, the two style rows and (unless ``creak`` is None) a creak rule."""
+    def reshape(manifest):
+        for name, spec in list(manifest["components"].items()):
+            if name.startswith("vector_estimator"):
+                spec["inputs"] = list(VECTOR_INPUTS_V5_2)
+            elif name.startswith("vocoder_bigvgan"):
+                del manifest["components"][name]
+            elif name.startswith("vocoder"):
+                spec["inputs"] = list(VOCODER_INPUTS_V5_2)
+        for bucket in manifest["controls"]["target_buckets"]["buckets"]:
+            bucket.pop("vocoder_bigvgan", None)
+        manifest["controls"].update(decoders=json.loads(json.dumps(DECODERS)), delivery_modes=json.loads(json.dumps(DELIVERY_MODES)))
+        if creak is not None:
+            manifest["controls"]["creak_rule"] = dict(creak)
+        manifest["controls"].update(json.loads(json.dumps(controls)))
+        if mutate is not None:
+            mutate(manifest)
+    return _v5_bundle(root, contract=GRAPH_CONTRACT_V5_2, mutate=reshape)
+
+
+def _engine(frames_per_phone: float = 1.0, **options) -> Engine:
+    tmp = tempfile.TemporaryDirectory()
+    graphs = _FakeGraphs(frames_per_phone)
+    engine = Engine(_v5_2_bundle(Path(tmp.name), **options), session_factory=graphs.factory)
+    engine._fake, engine._tmp = graphs, tmp
+    return engine
+
+
+def _stream(engine: Engine, text: str, **options):
+    plan = plan_records(records_from_text(text, voice="scylla", language=None), resolve_language=lambda voice, language: "en_us",
+                        nonverbal_spellings=True)
+    options = StreamOptions(**{"steps": 1, "seed": 0, **options})
+    return [e for e in synthesize_plan_stream(engine, plan, options) if e.type == "audio_chunk"]
+
+
+def _sentence():
+    return Sentence(phones=["<sil>", "a", "b", "l", "o", "<sil>"], word_starts=[])
+
+
+DELIVERY = (np.zeros((1, 5), np.float32), np.zeros((1, 5), bool))
+# Room for a few words per target: targets of 6 to 12 frames, a span of 64 phones.
+WIDE = dict(chunking=dict(min_target_frames=6, max_target_frames=12, min_target_phones=0),
+            span_conditioning=dict(context_max_phones=64, context_phones_each_side=8))
+
+
+class ContractV52Test(unittest.TestCase):
+    def test_the_fake_bundle_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            summary = validate_bundle_layout(_v5_2_bundle(Path(tmp)))
+        self.assertEqual((summary["graph_contract"], summary["singing"]), (GRAPH_CONTRACT_V5_2, True))
+        self.assertEqual(vector_inputs(GRAPH_CONTRACT_V5_2), (*VECTOR_INPUTS_V5, CONTOUR_INPUT))
+        self.assertEqual(VOCODER_INPUTS_V5_2, ("latents", "latent_mask", "f0", "noise"))
+
+    def test_graphs_must_have_the_inputs_of_the_contract(self):
+        def old_vocoder(manifest):
+            manifest["components"]["vocoder_8"]["inputs"] = list(VOCODER_INPUTS)
+
+        def old_flow(manifest):
+            manifest["components"]["vector_estimator"]["inputs"] = list(VECTOR_INPUTS_V5)
+        for mutate, component in ((old_vocoder, "vocoder_8"), (old_flow, "vector_estimator")):
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(BundleError, f"{component}.*inputs"):
+                validate_bundle_layout(_v5_2_bundle(Path(tmp), mutate=mutate))
+
+    def test_the_decoder_must_be_declared_with_its_inputs(self):
+        def undeclared(manifest):
+            del manifest["controls"]["decoders"]
+
+        def other_inputs(manifest):
+            manifest["controls"]["decoders"]["pulse"]["inputs"] = list(VOCODER_INPUTS)
+        for mutate, message in ((undeclared, "must declare the decoder"), (other_inputs, "must declare the inputs")):
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(BundleError, message):
+                validate_bundle_layout(_v5_2_bundle(Path(tmp), mutate=mutate))
+
+    def test_a_creak_rule_is_optional_but_must_be_whole(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            validate_bundle_layout(_v5_2_bundle(Path(tmp), creak=None))
+        for broken in (dict(CREAK_RULE, target=1.5), dict(CREAK_RULE, default="yes"), {k: v for k, v in CREAK_RULE.items() if k != "sonorant_chars"}):
+            with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(BundleError, "creak_rule"):
+                validate_bundle_layout(_v5_2_bundle(Path(tmp), creak=broken))
+
+
+class BlockPitchTest(unittest.TestCase):
+    def test_speech_blocks_read_the_curve_a_quarter_frame_either_side(self):
+        hz = np.asarray([100.0, 200.0, 400.0], np.float32)
+        blocks = speech_block_f0(hz)
+        want = [100.0, 100.0 * 2 ** 0.25, 100.0 * 2 ** 0.75, 200.0 * 2 ** 0.25, 200.0 * 2 ** 0.75, 400.0]   # log Hz; the ends held
+        np.testing.assert_allclose(blocks, want, rtol=1e-5)
+        self.assertEqual((blocks.dtype, speech_block_f0(hz[:1]).tolist(), speech_block_f0(hz[:0]).size), (np.float32, [100.0, 100.0], 0))
+
+    def test_sung_blocks_take_the_voiced_neighbour_and_bridge_the_gaps(self):
+        # Frames: unvoiced, voiced 200, voiced 400, unvoiced, unvoiced, voiced 100.
+        blocks = sung_block_f0(np.asarray([0.0, 200.0, 400.0, 0.0, 0.0, 100.0], np.float32))
+        self.assertEqual(blocks.shape, (12,))
+        # Up to the first voiced frame the nearer voiced value is taken or held; between two voiced frames, log Hz.
+        np.testing.assert_allclose(blocks[:6], [200.0, 200.0, 200.0, 200.0 * 2 ** 0.25, 200.0 * 2 ** 0.75, 400.0], rtol=1e-5)
+        # Blocks 6 to 9 have no voiced frame nearer: bridged in a straight line in Hz from block 5 (400) to block 10 (100).
+        np.testing.assert_allclose(blocks[6:10], [340.0, 280.0, 220.0, 160.0], rtol=1e-5)
+        np.testing.assert_allclose(blocks[10:], [100.0, 100.0], rtol=1e-5)
+        # Ends are held, and a curve with nothing voiced stays zero.
+        np.testing.assert_allclose(sung_block_f0(np.asarray([0.0, 300.0, 0.0], np.float32)), [300.0] * 6, rtol=1e-6)
+        self.assertFalse(sung_block_f0(np.zeros(4, np.float32)).any())
+
+    def test_the_engine_gives_pitch_per_latent_frame(self):
+        engine = _engine()
+        contour = np.asarray([[0.0, 1.0, 2.25], [-1.0, 1.0, 1.0]], np.float32)   # 10, 16 and 23.5 semitones over 100 Hz; the first unvoiced
+        hz = engine.speech_pitch(contour, "scylla", shift=2.0)
+        # Shifted, then held inside the voice's edges (5 to 25); the voicing channel is not used.
+        np.testing.assert_allclose(hz[:2], [100.0 * 2 ** (12.0 / 12), 100.0 * 2 ** (18.0 / 12)], rtol=1e-5)
+        self.assertTrue(100.0 * 2 ** (23.0 / 12) < hz[2] < 100.0 * 2 ** (25.0 / 12))
+        np.testing.assert_allclose(100.0 * 2.0 ** ((engine.melody(contour, "scylla", 2.0)[1:, 0] * 24.0 + 16.65) / 12), hz[1:], rtol=1e-5)
+        melody = np.asarray([[0.0, 0.5, 1.0], [9.0 / 24, 0.5, 1.0], [0.25, 0.0, 0.0]], np.float32)   # C4, A4, a rest
+        np.testing.assert_allclose(engine.sung_pitch(melody), [261.6256, 440.0, 0.0], rtol=1e-5)
+
+
+class CreakRuleTest(unittest.TestCase):
+    RULE = dict(target=0.25, min_median_st=7.0, sonorant_chars="aolw", scale=6.0, center=10.0)
+
+    def test_unvoiced_stretches_keep_their_last_part(self):
+        phones, durations = ["<sil>", "a", "b", "o"], [2, 8, 2, 8]
+        voicing = np.asarray([-1, -1] + [1, -1, -1, -1, -1, 1, 1, 1] + [-1, -1] + [1, 1, -1, -1, -1, -1, 1, 1], np.float32)
+        contour = np.stack([np.linspace(0.0, 1.0, 20, dtype=np.float32), voicing])
+        out, record = creak_trim(contour, phones, durations, **self.RULE)
+        # 8 of the 16 vowel frames are flagged (share 0.5): each stretch of 4 keeps its last 2 (target / share = half).
+        want = voicing.copy()
+        want[[3, 4, 14, 15]] = 1.0
+        np.testing.assert_array_equal(out[1], want)
+        np.testing.assert_array_equal(out[0], contour[0])                          # pitch untouched
+        np.testing.assert_array_equal(out[1][[0, 1, 10, 11]], [-1, -1, -1, -1])     # the silence and the consonant too
+        self.assertEqual(record, dict(applied=True, share=0.5, after=0.25, median_st=record["median_st"]))
+        self.assertIsNot(out, contour)
+        np.testing.assert_array_equal(contour[1], voicing)
+
+    def test_fractions_carry_to_the_next_stretch(self):
+        phones, durations = ["a"], [12]
+        voicing = np.asarray([1, -1, -1, -1, 1, -1, -1, -1, 1, 1, 1, 1], np.float32)   # two stretches of 3; share 0.5
+        contour = np.stack([np.full(12, 0.5, np.float32), voicing])
+        out, record = creak_trim(contour, phones, durations, **dict(self.RULE, target=0.25))
+        # Each stretch may keep 1.5 frames: the first keeps 1 and carries 0.5, the second keeps 2.
+        self.assertEqual((out[1] <= 0).tolist(), [False, False, False, True, False, False, True, True, False, False, False, False])
+        self.assertEqual(record["after"], 0.25)
+        # The frames flagged voiced take the mean voicing value of the voiced frames.
+        self.assertEqual(float(out[1][1]), 1.0)
+
+    def test_low_voices_and_small_shares_are_left_alone(self):
+        phones, durations = ["a"], [10]
+        voicing = np.asarray([1, 1, -1, -1, -1, -1, 1, 1, 1, 1], np.float32)
+        low = np.stack([np.full(10, -1.0, np.float32), voicing])                   # 4 semitones over 100 Hz: under the floor
+        out, record = creak_trim(low, phones, durations, **self.RULE)
+        self.assertIs(out, low)
+        self.assertEqual((record["applied"], record["share"], record["median_st"]), (False, 0.4, 4.0))
+        high = np.stack([np.full(10, 0.5, np.float32), voicing])
+        self.assertIs(creak_trim(high, phones, durations, **dict(self.RULE, target=0.4))[0], high)   # the share is not above the target
+        self.assertTrue(creak_trim(high, phones, durations, **dict(self.RULE, target=0.3))[1]["applied"])
+        # No vowel or sonorant frames, or none of them voiced: nothing to measure.
+        self.assertEqual(creak_trim(high, ["b"], durations, **self.RULE)[1]["share"], None)
+        self.assertEqual(creak_trim(high, ["<a>"], durations, **self.RULE)[1]["share"], None)
+        with self.assertRaisesRegex(ValueError, "durations"):
+            creak_trim(high, phones, [9], **self.RULE)
+
+
+class SpeechV52Test(unittest.TestCase):
+    def test_the_flow_takes_a_zero_contour_and_the_decoder_pitch_and_noise(self):
+        engine = _engine()
+        events = _stream(engine, "hello wow.")
+        frames = events[0].metadata["latent_frames"]
+        self.assertEqual(events[0].audio.shape, (frames * HOP,))
+        for call in _calls(engine, "vector_estimator"):
+            self.assertEqual(call[CONTOUR_INPUT].shape, (1, call["noise"].shape[-1], 3))
+            self.assertFalse(call[CONTOUR_INPUT].any())
+        decoded = _calls(engine, "vocoder")
+        self.assertEqual(len(decoded), 1)
+        call = decoded[0]
+        bucket = call["latents"].shape[-1]
+        self.assertEqual({k for k in call if k != "name"}, set(VOCODER_INPUTS_V5_2))
+        self.assertEqual((call["latents"].shape, call["f0"].shape, call["noise"].shape), ((1, 24, bucket), (1, 2 * bucket), (1, bucket * HOP)))
+        self.assertEqual((call["f0"].dtype, call["noise"].dtype, int(call["latent_mask"].sum())), (np.float32, np.float32, frames))
+        self.assertTrue(np.isfinite(call["f0"]).all() and (call["f0"] > 0).all())
+        self.assertTrue((call["f0"][0, 2 * frames:] == call["f0"][0, 2 * frames - 1]).all())   # the last block's pitch is held
+        self.assertTrue(call["noise"][0, :frames * HOP].std() > 0.5 and not call["noise"][0, frames * HOP:].any())
+
+    def test_a_seed_reproduces_the_audio(self):
+        first, again, other = (_stream(_engine(), "hello wow.", seed=seed)[0].audio for seed in (3, 3, 4))
+        np.testing.assert_array_equal(first, again)
+        self.assertFalse(np.array_equal(first, other))
+
+    def test_left_context_brings_its_own_pitch(self):
+        engine = _engine()
+        latents, left = np.full((24, 3), 0.5, np.float32), np.full((24, 6), 0.25, np.float32)
+        pitch, left_pitch = np.asarray([200.0, 200.0, 200.0], np.float32), np.full(6, 100.0, np.float32)
+        audio = engine.decode(latents, voice="scylla", language="en_us", left=left, pitch=pitch, left_pitch=left_pitch,
+                              rng=np.random.default_rng(0))
+        call = _calls(engine, "vocoder")[-1]
+        self.assertEqual((audio.shape, int(call["latent_mask"].sum())), ((3 * HOP,), 4 + 3))   # decoding.context_frames is 4
+        # Blocks: the four context frames at 100 Hz, then the target, whose first block starts from the context's last frame.
+        np.testing.assert_allclose(call["f0"][0, :14], [100.0] * 7 + [100.0 * 2 ** 0.25, 100.0 * 2 ** 0.75] + [200.0] * 5, rtol=1e-5)
+        np.testing.assert_allclose(audio[:256], 100.0 * 2 ** 0.75 / 1000 + call["noise"][0, 4 * HOP:4 * HOP + 256] / 100, rtol=1e-5)
+        with self.assertRaisesRegex(ValueError, "needs the pitch"):
+            engine.decode(latents, voice="scylla", language="en_us")
+        with self.assertRaisesRegex(ValueError, "left context"):
+            engine.decode(latents, voice="scylla", language="en_us", left=left, pitch=pitch)
+
+    def test_a_chain_decodes_each_target_after_the_pitch_before_it(self):
+        engine = _engine(**WIDE)
+        events = _stream(engine, "wow wow. bob wow.", creak_rule=False)
+        self.assertEqual(len(events), 2)
+        first, second = _calls(engine, "vocoder")
+        context = int(second["latent_mask"].sum()) - events[1].metadata["latent_frames"]
+        self.assertEqual(context, 4)
+        frames = events[0].metadata["latent_frames"]
+        # The context blocks of the second decode are the last blocks of the first target's own curve.
+        np.testing.assert_allclose(second["f0"][0, 1:2 * context - 1], first["f0"][0, 2 * (frames - context) + 1:2 * frames - 1], rtol=1e-6)
+
+    def test_the_creak_rule_is_on_by_default_and_can_be_turned_off(self):
+        text = "wow wow wow."
+        on, off = _engine(**WIDE), _engine(**WIDE)
+        with_rule = _stream(on, text, seed=1)[0]
+        without = _stream(off, text, seed=1, creak_rule=False)[0]
+        record = with_rule.metadata["creak_rule"]
+        self.assertTrue(record["applied"] and record["after"] < record["share"])
+        self.assertNotIn("creak_rule", without.metadata)
+        voiced_on, voiced_off = (_calls(e, "vector_estimator")[0]["expanded_melody"][0, :, 2] for e in (on, off))
+        self.assertTrue((voiced_on >= voiced_off).all() and voiced_on.sum() > voiced_off.sum())   # it only ever flags frames voiced
+        # The decoder's pitch does not depend on the voicing flags.
+        np.testing.assert_array_equal(_calls(on, "vocoder")[0]["f0"], _calls(off, "vocoder")[0]["f0"])
+        # A bundle that turns the rule off by default applies it on request; one without the rule ignores the request.
+        asked = _engine(creak=dict(CREAK_RULE, default=False), **WIDE)
+        self.assertNotIn("creak_rule", _stream(asked, text, seed=1)[0].metadata)
+        self.assertTrue(_stream(asked, text, seed=1, creak_rule=True)[0].metadata["creak_rule"]["applied"])
+        self.assertNotIn("creak_rule", _stream(_engine(creak=None, **WIDE), text, seed=1, creak_rule=True)[0].metadata)
+
+    def test_requests_and_the_command_line_carry_the_switch(self):
+        engine = _engine(**WIDE)
+        runtime = ScyllasBandRuntime(engine, bundle_dir=engine.bundle_dir, backend="onnx")
+        self.assertEqual(runtime.runtime_status()["creak_rule"], True)
+        self.assertIsNone(runtime.stream_options().creak_rule)
+        self.assertIs(runtime.stream_options(creak_rule=False).creak_rule, False)
+        text = "wow wow wow."
+        default = runtime.synthesize(SynthesisRequest(text=text, voice_id="scylla", seed=1, steps=1))
+        off = runtime.synthesize(SynthesisRequest(text=text, voice_id="scylla", seed=1, steps=1, creak_rule=False))
+        self.assertIn("creak_rule", default.metadata["chunks"][0])
+        self.assertNotIn("creak_rule", off.metadata["chunks"][0])
+        parser = build_parser()
+        self.assertIs(parser.parse_args(["speak", "hi", "--no-creak-rule"]).creak_rule, False)
+        self.assertIsNone(parser.parse_args(["speak", "hi"]).creak_rule)
+
+    def test_steps_and_samplers_come_from_the_manifest(self):
+        def pitch_settings(manifest):
+            manifest["controls"]["pitch"].update(steps=dict(default=5), sampler=dict(default="heun"))
+        engine = _engine(steps=dict(default=3), sampler=dict(default="euler"), mutate=pitch_settings)
+        runtime = ScyllasBandRuntime(engine, bundle_dir=engine.bundle_dir, backend="onnx")
+        self.assertEqual((runtime.default_steps, runtime.default_sampler, engine.pitch_steps, engine.pitch_sampler), (3, "euler", 5, "heun"))
+        result = runtime.synthesize(SynthesisRequest(text="hello wow.", voice_id="scylla", seed=0))
+        self.assertEqual(len(_calls(engine, "vector_estimator")), 3)      # Euler: one call per step
+        self.assertEqual(len(_calls(engine, "pitch_estimator")), 10)      # Heun: two
+        self.assertEqual([result.metadata["chunks"][0][k] for k in ("steps", "sampler", "pitch_steps", "pitch_sampler")], [3, "euler", 5, "heun"])
+
+    def test_only_the_spoken_style_is_spoken(self):
+        engine = _engine()
+        self.assertEqual(engine.speech_styles, ("spoken",))
+        for style, message in (("sung", "sung style"), ("rap", "cannot be spoken")):
+            with self.assertRaisesRegex(ValueError, message):
+                engine.speech_style(style)
+
+
+class SingingV52Test(unittest.TestCase):
+    def test_the_old_style_names_sing_the_one_sung_row(self):
+        engine = _engine()
+        self.assertEqual(singing_styles(engine), ["sung", "pop", "ballad", "rock"])
+        for style in ("sung", "pop", "rock"):
+            self.assertEqual(plan_song(dict(SCORE, style=style), engine, "scylla", "en_us", pad=PAD).mode_id, 1)
+
+    def test_a_phrase_is_one_flow_call_per_evaluation_from_the_score_alone(self):
+        engine = _engine()
+        result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD)
+        names = {c["name"].rsplit("_", 1)[0] if c["name"][-1].isdigit() else c["name"] for c in engine._fake.calls}
+        self.assertFalse({"duration_predictor", "pitch_estimator", "pitch_context_encoder"} & names)
+        flows = _calls(engine, "vector_estimator")
+        self.assertEqual(len(flows), 2 * 4)                                # two phrases, Heun with the manifest's two steps, no guidance
+        self.assertEqual({c["delivery_mode_id"].tolist()[0] for c in flows}, {1})
+        self.assertTrue(all(c["expanded_melody"].any() and not c[CONTOUR_INPUT].any() for c in flows))
+        np.testing.assert_array_equal(flows[0]["identity_reference"], np.asarray([IDENTITY], np.float32))
+        self.assertEqual((result.metadata["guidance"], result.metadata["decoder"], result.metadata["mode_id"], result.metadata["steps"]),
+                         (1.0, "pulse", 1, 2))
+        self.assertEqual([p["contour_source"] for p in result.metadata["phrases"]], ["score", "score"])
+        self.assertTrue(np.isfinite(result.audio).all() and np.abs(result.audio).max() > 0)
+        with self.assertRaisesRegex(ValueError, "without guidance"):
+            sing(engine, SCORE, "scylla", "en_us", guidance=3.0, pad=PAD)
+        self.assertEqual(sing(engine, SCORE, "scylla", "en_us", seed=0, guidance=1.0, pad=PAD).metadata["guidance"], 1.0)
+
+    def test_the_decoder_pitch_is_the_score_melody_bridged_over_rests(self):
+        engine = _engine()
+        plan = plan_song(SCORE, engine, "scylla", "en_us", pad=PAD, register=False)
+        sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False)
+        for item, call in zip(plan.phrases, _calls(engine, "vocoder")):
+            frames = item.frames
+            self.assertEqual(int(call["latent_mask"].sum()), frames)
+            want = sung_block_f0(np.where(item.melody[:, 2] > 0.5, 440.0 * 2.0 ** ((item.melody[:, 0] * 24.0 + 60.0 - 69.0) / 12.0), 0.0))
+            np.testing.assert_allclose(call["f0"][0, :2 * frames], want, rtol=1e-6)
+            self.assertTrue((call["f0"][0, :2 * frames] > 0).all())           # rests and the lead-in are bridged or held, never zero
+        first = _calls(engine, "vocoder")[0]["f0"][0]
+        self.assertAlmostEqual(float(first[2]), 261.6256, places=2)           # "hello" on C4
+
+    def test_a_contour_is_fed_beside_the_score_and_gives_the_decoder_pitch(self):
+        engine = _engine()
+        plan = plan_song(SCORE, engine, "scylla", "en_us", pad=PAD, register=False)
+        contours = []
+        for item in plan.phrases:
+            contour = item.melody.copy()
+            contour[:, 0] = (contour[:, 0] + 1.0 / 24) * contour[:, 2]        # a semitone above the score
+            contours.append(contour)
+        result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False, contours=[contours[0], None])
+        self.assertEqual([p["contour_source"] for p in result.metadata["phrases"]], ["contour", "score"])
+        flows = _calls(engine, "vector_estimator")
+        frames = plan.phrases[0].frames
+        np.testing.assert_array_equal(flows[0][CONTOUR_INPUT][0, :frames], contours[0])
+        np.testing.assert_array_equal(flows[0]["expanded_melody"][0, :frames], plan.phrases[0].melody)
+        self.assertFalse(flows[-1][CONTOUR_INPUT].any())
+        self.assertAlmostEqual(float(_calls(engine, "vocoder")[0]["f0"][0, 2]), 261.6256 * 2 ** (1 / 12), places=2)
+        with self.assertRaisesRegex(ValueError, "one entry per phrase"):
+            sing(engine, SCORE, "scylla", "en_us", pad=PAD, contours=[contours[0]])
+        with self.assertRaisesRegex(ValueError, r"contour must be \["):
+            engine.synthesize_sentence(plan.phrases[0].sentence, voice="scylla", language="en_us", delivery=DELIVERY, steps=1,
+                                       durations=plan.phrases[0].durations, melody=plan.phrases[0].melody, delivery_mode=1,
+                                       contour=contours[0][:-1])
+        with self.assertRaisesRegex(ValueError, "sung target"):
+            engine.synthesize_sentence(_sentence(), voice="scylla", language="en_us", delivery=DELIVERY, steps=1, durations=[1] * 6,
+                                       contour=np.zeros((6, 3), np.float32))
+
+
+if __name__ == "__main__":
+    unittest.main()

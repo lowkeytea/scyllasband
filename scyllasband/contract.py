@@ -1,6 +1,6 @@
 """Bundle contract: what a Scylla's Band model bundle must contain for this runtime.
 
-Three graph contracts are accepted:
+Four graph contracts are accepted:
 
 - ``scyllasband_measured_controls_v3``: the spoken model. The flow (``vector_estimator[_N]``) takes ``VECTOR_INPUTS``.
 - ``scyllasband_measured_controls_v4``: the same graphs plus singing. The flow takes ``VECTOR_INPUTS_V4``, which adds the
@@ -13,6 +13,11 @@ Three graph contracts are accepted:
   list the ones speech may use, ``controls_absent.styles`` those of them that take neither intensity nor pace.
   The pitch graphs also take the contour rendered so far as a prefix. A bucket may name any decoder that
   ``controls.decoders`` declares.
+- ``scyllasband_measured_controls_v5_2``: the v5 contract with a decoder that takes pitch and noise. The flow takes one more
+  input, ``expanded_contour`` (f32 [1, frames, 3]: zeros for speech; for a sung target the pitch contour beside the score,
+  or zeros), and the vocoder graphs take ``VOCODER_INPUTS_V5_2``: the latents and their mask, ``f0`` (Hz, one value per
+  256-sample block, two per latent frame) and ``noise`` (unit normal, one value per output sample). The runtime prepares
+  ``f0`` as ``controls.decoders.<name>.f0`` states and may apply the bundle's ``controls.creak_rule`` to spoken contours.
 
 ``CONTRACT_VERSION`` stays ``1.0.0``: it names the manifest layout (assets, components, buckets, controls), which v4 bundles
 keep; what changed is the graph contract, which the manifest declares separately and the runtime reads per bundle. A v3
@@ -29,8 +34,11 @@ CONTRACT_VERSION = "1.0.0"
 GRAPH_CONTRACT = "scyllasband_measured_controls_v3"
 GRAPH_CONTRACT_V4 = "scyllasband_measured_controls_v4"
 GRAPH_CONTRACT_V5 = "scyllasband_measured_controls_v5"
+GRAPH_CONTRACT_V5_2 = "scyllasband_measured_controls_v5_2"   # v5 with a decoder that takes pitch and noise
 GRAPH_CONTRACTS_V5 = (GRAPH_CONTRACT_V5, "scyllasband_measured_controls_v5_1")   # one contract under either name
-GRAPH_CONTRACTS = (GRAPH_CONTRACT, GRAPH_CONTRACT_V4, *GRAPH_CONTRACTS_V5)
+# Every contract with the v5 tables (identity vectors, style rows, the pitch prefix, pause marks).
+GRAPH_CONTRACTS_V5_FAMILY = (*GRAPH_CONTRACTS_V5, GRAPH_CONTRACT_V5_2)
+GRAPH_CONTRACTS = (GRAPH_CONTRACT, GRAPH_CONTRACT_V4, *GRAPH_CONTRACTS_V5_FAMILY)
 DURATION_INPUTS = ("span_phone_ids", "span_segment_ids", "span_mask", "voice_id", "language_id", "delivery_values", "delivery_present")
 CONTEXT_INPUTS = ("span_context_phone_ids", "span_context_segment_ids", "span_context_mask")
 EVENT_INPUTS = ("expanded_boundary_event_ids", "expanded_modifier_event_ids", "expanded_phone_phase", "expanded_phone_log_duration",
@@ -51,6 +59,11 @@ DURATION_INPUTS_V5 = (*DURATION_INPUTS, IDENTITY_INPUT, STYLE_INPUT)
 VECTOR_INPUTS_V5 = (*VECTOR_INPUTS, IDENTITY_INPUT, DELIVERY_MODE_INPUT)
 PITCH_INPUTS_V5 = (*PITCH_INPUTS, "prefix_latents", "prefix_mask", IDENTITY_INPUT, DELIVERY_MODE_INPUT)
 VOCODER_INPUTS = ("latents", "latent_mask", "voice_id", "language_id", "emotion_id")
+# v5_2: the flow also takes the sung pitch contour (``expanded_contour`` f32 [1, frames, 3]; zeros for speech), and the
+# decoder takes pitch and noise (``f0`` f32 [1, 2 * frames] in Hz, ``noise`` f32 [1, frames * 512]) instead of the three ids.
+CONTOUR_INPUT = "expanded_contour"
+VECTOR_INPUTS_V5_2 = (*VECTOR_INPUTS_V5, CONTOUR_INPUT)
+VOCODER_INPUTS_V5_2 = ("latents", "latent_mask", "f0", "noise")
 COMPONENT_INPUTS = {"g2p": ("text",), "duration_predictor": DURATION_INPUTS, "vector_context_encoder": CONTEXT_INPUTS,
                     "pitch_context_encoder": CONTEXT_INPUTS}
 OPTIONAL_BUCKET_COMPONENTS = {"vocoder_bigvgan": VOCODER_INPUTS}   # bucket key -> inputs; validated only when a bucket names one
@@ -70,8 +83,11 @@ def load_manifest(bundle_dir: str | Path) -> dict[str, Any]:
 
 
 def vector_inputs(graph_contract: str | None) -> tuple[str, ...]:
-    """The flow's inputs under a graph contract: v4 adds the delivery mode id (v3 has none), v5 the identity vector."""
-    if graph_contract in GRAPH_CONTRACTS_V5:
+    """The flow's inputs under a graph contract: v4 adds the delivery mode id (v3 has none), v5 the identity vector, v5_2
+    the sung contour."""
+    if graph_contract == GRAPH_CONTRACT_V5_2:
+        return VECTOR_INPUTS_V5_2
+    if graph_contract in GRAPH_CONTRACTS_V5_FAMILY:
         return VECTOR_INPUTS_V5
     return VECTOR_INPUTS_V4 if graph_contract == GRAPH_CONTRACT_V4 else VECTOR_INPUTS
 
@@ -96,20 +112,23 @@ def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
     if not buckets:
         raise BundleError("Bundle declares no latent-frame buckets")
     expected = dict(COMPONENT_INPUTS)
-    v5 = graph_contract in GRAPH_CONTRACTS_V5
+    v5 = graph_contract in GRAPH_CONTRACTS_V5_FAMILY
+    vocoder_inputs = VOCODER_INPUTS_V5_2 if graph_contract == GRAPH_CONTRACT_V5_2 else VOCODER_INPUTS
     optional_keys = dict(OPTIONAL_BUCKET_COMPONENTS)
     if v5:
         expected["duration_predictor"] = DURATION_INPUTS_V5
         _validate_v5(bundle_dir, manifest)
+        if graph_contract == GRAPH_CONTRACT_V5_2:
+            _validate_v5_2(manifest)
         # Any decoder the manifest declares may be named by a bucket under its component's base name.
         for spec in (controls.get("decoders") or {}).values():
             if str(spec.get("component") or "vocoder") != "vocoder":
-                optional_keys[str(spec["component"])] = VOCODER_INPUTS
+                optional_keys[str(spec["component"])] = vocoder_inputs
     optional: dict[str, tuple[str, ...]] = {}
     for bucket in buckets:
         expected[str(bucket["vector_estimator"])] = vector_inputs(graph_contract)
         expected[str(bucket["pitch_estimator"])] = PITCH_INPUTS_V5 if v5 else PITCH_INPUTS
-        expected[str(bucket["vocoder"])] = VOCODER_INPUTS
+        expected[str(bucket["vocoder"])] = vocoder_inputs
         for key, inputs in optional_keys.items():
             if bucket.get(key):
                 optional[str(bucket[key])] = inputs
@@ -174,6 +193,30 @@ def _validate_v5(bundle_dir: Path, manifest: Mapping[str, Any]) -> None:
         vocab = json.loads((bundle_dir / assets["phone_vocab"]).read_text(encoding="utf-8"))
         if marks.get("token") not in dict(vocab.get("token_to_id", vocab)):
             raise BundleError(f"Bundle pause mark {marks.get('token')!r} is not in the phone vocabulary")
+
+
+def _validate_v5_2(manifest: Mapping[str, Any]) -> None:
+    """What a v5_2 bundle declares beside the v5 tables: the decoder behind its ``vocoder`` graphs, with the pitch and noise
+    inputs, and, where it has one, a well-formed creak rule."""
+    controls = manifest.get("controls") or {}
+    decoders = controls.get("decoders")
+    main = [name for name, spec in (decoders or {}).items() if str((spec or {}).get("component") or "vocoder") == "vocoder"]
+    if len(main) != 1:
+        raise BundleError("A bundle under this graph contract must declare the decoder behind its vocoder graphs "
+                          "(one entry of controls.decoders with component 'vocoder')")
+    if tuple(decoders[main[0]].get("inputs") or ()) != VOCODER_INPUTS_V5_2:
+        raise BundleError(f"Bundle decoder {main[0]!r} must declare the inputs {list(VOCODER_INPUTS_V5_2)}")
+    rule = controls.get("creak_rule")
+    if rule is None:
+        return
+    try:
+        target, floor = float(rule["target"]), float(rule["min_median_st"])
+        well_formed = 0.0 < target < 1.0 and floor == floor and isinstance(rule["sonorant_chars"], str) and bool(rule["sonorant_chars"])
+    except (KeyError, TypeError, ValueError):
+        well_formed = False
+    if not well_formed or not isinstance(rule.get("default"), bool):
+        raise BundleError("Bundle controls.creak_rule must give default (true or false), target (between 0 and 1), min_median_st and "
+                          "sonorant_chars")
 
 
 def _release(controls: Mapping[str, Any]) -> str | None:

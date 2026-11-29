@@ -1163,7 +1163,7 @@ class StreamingTargetTest(unittest.TestCase):
 # --- fakes --------------------------------------------------------------------------------------------------------------
 class _FakeGraphs:
     """Graph stand-ins with the bundle's input names. The vocoder returns frames * 512 - 256 samples, like the real one;
-    the BigVGAN decoder of a v4 bundle returns frames * 512."""
+    the BigVGAN decoder of a v4 bundle returns frames * 512, and so does a decoder that is fed pitch and noise."""
 
     def __init__(self, frames_per_phone: float):
         self.frames_per_phone, self.calls = frames_per_phone, []
@@ -1190,6 +1190,9 @@ class _FakeGraphs:
                 if name.startswith("vector_estimator"):
                     return -feeds["noise"]
                 frames = feeds["latents"].shape[-1]
+                if "f0" in feeds:   # a decoder that takes pitch and noise: each sample its block's pitch / 1000 + its noise / 100
+                    valid = np.repeat(feeds["latent_mask"][0], 512)
+                    return np.where(valid, np.repeat(feeds["f0"][0], 256) / 1000 + feeds["noise"][0] / 100, 0.0).astype(np.float32)[None]
                 if name.startswith("vocoder_bigvgan"):
                     if graphs.bigvgan_by_frame:
                         values = np.where(feeds["latent_mask"][0], feeds["latents"][0, 0], 0.0).astype(np.float32)

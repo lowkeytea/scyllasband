@@ -27,6 +27,15 @@ read from the bundle): the duration, pitch and flow graphs all take the target's
 and pitch graphs were trained on (``duration_styles_trained``: spoken, and rap, which is spoken with intensity and pace
 unset); the other rows are sung from a score. The pitch predictor continues from the contour rendered so far, pauses
 after punctuation carry the sounded-pause mark, and an opening "Uh-uh" keeps minimum lengths (:mod:`scyllasband.events`).
+
+A v5_2 bundle is a v5 bundle whose decoder takes pitch and noise (``controls.decoders.<name>.inputs``): beside the latents
+it is fed ``f0``, one value in Hz per 256-sample block, and unit-normal ``noise``, one value per output sample. The engine
+keeps the pitch of every target per latent frame (``SentenceResult.pitch``: for speech from the contour the flow was
+given, after the pitch shift and the soft limit; for a sung target from its contour, else from the score's melody) and
+turns it into block values when it decodes (:func:`speech_block_f0`, :func:`sung_block_f0`); frames decoded as left
+context bring their own pitch. Its flow also takes ``expanded_contour`` (zeros for speech), and a bundle may declare a
+creak rule (``controls.creak_rule``, :func:`creak_trim`) that the engine applies to each spoken contour before the flow
+sees it.
 """
 
 from __future__ import annotations
@@ -43,7 +52,8 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from .contract import DELIVERY_MODE_INPUT, GRAPH_CONTRACTS, GRAPH_CONTRACTS_V5, GRAPH_CONTRACT_V4, IDENTITY_INPUT, STYLE_INPUT
+from .contract import (CONTOUR_INPUT, DELIVERY_MODE_INPUT, GRAPH_CONTRACTS, GRAPH_CONTRACTS_V5_FAMILY, GRAPH_CONTRACT_V4, GRAPH_CONTRACT_V5_2,
+                       IDENTITY_INPUT, STYLE_INPUT)
 from .events import frame_events, frames_to_durations, modifier_bits, opening_minimums
 from .g2p_phrases import is_non_acoustic_phone_modifier
 from .g2p import SILENCE, G2PFrontend
@@ -62,6 +72,89 @@ MIN_TARGET_FRAMES, MAX_TARGET_FRAMES = 64, 420
 MIN_TARGET_PHONES_V5 = 12
 # A dash typed with no spaces around it ("a—dream") interrupts the word before it: its pause lasts at least this long.
 TIGHT_DASH_PAUSE_SECONDS, LATENT_SAMPLE_RATE = 0.3, 24000
+A4_MIDI = 69.0   # the MIDI note of the sung pitch reference (440 Hz)
+
+
+def speech_block_f0(latent_hz: np.ndarray) -> np.ndarray:
+    """Pitch per latent frame [T] (Hz, all positive) -> pitch per 256-sample block [2T]: block m reads the curve at
+    m / 2 - 0.25 latent frames, linear in log Hz between the two neighbouring frames, the ends held
+    (``controls.decoders.<name>.f0.speech.block``)."""
+    hz = np.asarray(latent_hz, np.float32).reshape(-1)
+    if not hz.size:
+        return np.zeros(0, np.float32)
+    log = np.log(hz)
+    before, after = np.concatenate([log[:1], log[:-1]]), np.concatenate([log[1:], log[-1:]])
+    return np.exp(np.stack([0.25 * before + 0.75 * log, 0.75 * log + 0.25 * after], -1).reshape(-1)).astype(np.float32)
+
+
+def sung_block_f0(latent_hz: np.ndarray) -> np.ndarray:
+    """Sung pitch per latent frame [T] (Hz; 0 = unvoiced) -> pitch per 256-sample block [2T]: block m reads the curve at
+    m / 2 - 0.25 latent frames, in log Hz when both neighbouring frames are voiced, the nearer frame's value when only it
+    is voiced, else 0; then every 0 is bridged linearly in Hz between the voiced blocks on either side, the ends held. A
+    curve with no voiced block stays 0 (``controls.decoders.<name>.f0.sung.block``)."""
+    c = np.asarray(latent_hz, np.float32).reshape(-1)
+    if not c.size:
+        return np.zeros(0, np.float32)
+    voiced = c > 1.0
+    x = np.arange(2 * c.size) / 2 - 0.25
+    a = np.clip(np.floor(x).astype(int), 0, c.size - 1)
+    b = np.clip(a + 1, 0, c.size - 1)
+    w = np.clip(x - np.floor(x), 0, 1)
+    near = np.where(w < 0.5, a, b)
+    log = np.log(np.maximum(c, 1.0))
+    out = np.where(voiced[a] & voiced[b], np.exp(log[a] * (1 - w) + log[b] * w), np.where(voiced[near], c[near], 0.0)).astype(np.float32)
+    empty = out == 0
+    if empty.any() and not empty.all():
+        out[empty] = np.interp(np.where(empty)[0], np.where(~empty)[0], out[~empty])
+    return out
+
+
+def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, target: float, min_median_st: float,
+               sonorant_chars: str, scale: float, center: float, voiced_threshold: float = 0.5) -> tuple[np.ndarray, dict[str, Any]]:
+    """The creak rule (``controls.creak_rule``) on one sampled pitch contour [2, T] (pitch line, voicing channel), before
+    any pitch shift. The flow renders creak where a vowel or sonorant frame is flagged unvoiced, and the share of such
+    frames swings from draw to draw. On the frames of phones that hold any of ``sonorant_chars`` (``<tokens>`` excluded):
+    when the median voiced pitch is at least ``min_median_st`` semitones over 100 Hz and the share flagged unvoiced is
+    above ``target``, each unvoiced stretch keeps only its last part, its length scaled by target / share (fractions carry
+    to the next stretch); the frames in front of it are flagged voiced, at the mean voicing value of the voiced frames.
+    Pitch values and every other frame are untouched, and the rule never adds unvoiced frames.
+
+    Returns (the contour, {applied, share, after, median_st})."""
+    contour = np.asarray(contour, np.float32)
+    total = contour.shape[-1]
+    if int(sum(durations)) != total:
+        raise ValueError("creak rule: the phone durations do not cover the contour")
+    sonorant = [not str(phone).startswith("<") and any(ch in sonorant_chars for ch in str(phone)) for phone in phones]
+    mask = np.repeat(np.asarray(sonorant, bool), np.asarray(durations, np.int64)) if total else np.zeros(0, bool)
+    voiced = contour[1] > np.float32(2.0 * voiced_threshold - 1.0)
+    unvoiced = ~voiced & mask
+    record: dict[str, Any] = dict(applied=False, share=None, after=None, median_st=None)
+    if not mask.any() or not (voiced & mask).any():
+        return contour, record
+    share = float(unvoiced[mask].mean())
+    median = float(np.median(contour[0][voiced & mask] * np.float32(scale) + np.float32(center)))
+    record.update(share=round(share, 3), after=round(share, 3), median_st=round(median, 2))
+    if median < float(min_median_st) or share <= float(target):
+        return contour, record
+    keep = float(target) / share
+    out = contour.copy()
+    on = np.float32(contour[1][voiced].mean())
+    t, carry = 0, 0.0
+    while t < total:
+        if not unvoiced[t]:
+            t += 1
+            continue
+        end = t
+        while end < total and unvoiced[end]:
+            end += 1
+        want = (end - t) * keep + carry
+        kept = int(np.floor(want + 1e-9))
+        carry = want - kept
+        out[1, t:end - kept] = on
+        t = end
+    after = ~(out[1] > np.float32(2.0 * voiced_threshold - 1.0))
+    record.update(applied=True, after=round(float(after[mask].mean()), 3))
+    return out, record
 
 
 def balanced_context(before: Sequence[int], target: Sequence[int], after: Sequence[int], max_phones: int) -> tuple[list[int], list[int]]:
@@ -110,6 +203,7 @@ class SentenceResult:
     bucket: int
     metadata: dict[str, Any]
     contour: np.ndarray | None = None   # [2, T] the pitch contour as rendered (soft-limited, before any pitch shift); v5 chains it
+    pitch: np.ndarray | None = None     # [T] Hz per latent frame for a decoder that takes pitch (0 = unvoiced, sung targets only)
 
 
 CUDA_HINT = ("ONNX Runtime with CUDA is needed for --compute-units gpu: install the runtime with the cuda extra "
@@ -263,7 +357,9 @@ class Engine:
         # v5: each voice's fixed identity vector is a graph input, the duration and pitch graphs take the style row too, the
         # pitch predictor takes the contour rendered so far as a prefix, and pauses after punctuation carry the
         # sounded-pause mark by default (controls.pause_marks).
-        self.v5 = self.graph_contract in GRAPH_CONTRACTS_V5
+        self.v5 = self.graph_contract in GRAPH_CONTRACTS_V5_FAMILY
+        # v5_2: the flow also takes the sung contour (zeros for speech), and the decoder takes pitch and noise.
+        self.v5_2 = self.graph_contract == GRAPH_CONTRACT_V5_2
         # v4 and v5 flows take the delivery mode id on every call (the spoken row for speech); v3 flows have no such input.
         self.feeds_delivery_mode = self.graph_contract == GRAPH_CONTRACT_V4 or self.v5
         self.identity: dict[int, np.ndarray] = {}
@@ -289,6 +385,19 @@ class Engine:
         # Speech styles trained with the intensity and pace slots absent (the score-free rap rows).
         self.uncontrolled_styles = frozenset(str(style) for style in (modes.get("controls_absent") or {}).get("styles") or ())
         self.decoders = {str(k): dict(v) for k, v in (controls.get("decoders") or DEFAULT_DECODERS).items()}
+        # The decoder speech uses: vocos where the bundle declares it (every bundle before v5_2), else the decoder behind the
+        # bundle's vocoder graphs.
+        self.default_decoder = "vocos" if "vocos" in self.decoders else next(
+            (name for name, spec in self.decoders.items() if str(spec.get("component") or "vocoder") == "vocoder"), "vocos")
+        # How pitch becomes the decoder's f0 input, where a decoder takes one (controls.decoders.<name>.f0).
+        self.f0_rule: dict[str, Any] | None = next((dict(spec.get("f0") or {}) for spec in self.decoders.values()
+                                                    if "f0" in (spec.get("inputs") or ())), None)
+        # The creak rule (controls.creak_rule): applied to the sampled contour of each target spoken in one of its styles.
+        rule = controls.get("creak_rule")
+        self.creak_rule: dict[str, Any] | None = dict(rule) if isinstance(rule, Mapping) else None
+        self.creak_default = bool(self.creak_rule and self.creak_rule.get("default"))
+        self.creak_rows = frozenset(int(self.delivery_modes.get(str(style), -1) if str(style) != "spoken" else self.spoken_mode)
+                                    for style in (self.creak_rule or {}).get("styles", ("spoken",)))
         assets = self.manifest["assets"]
         vocab = json.loads((self.bundle_dir / assets["phone_vocab"]).read_text(encoding="utf-8"))
         self.phone_to_id: dict[str, int] = {str(k): int(v) for k, v in dict(vocab.get("token_to_id", vocab)).items()}
@@ -434,6 +543,8 @@ class Engine:
                 continue
             if self.decoder_rule(name)[1] != 0:
                 raise ValueError(f"The {name} decoder cannot decode in windows (its output is not whole frames)")
+            if self.decoder_takes_pitch(name):
+                raise ValueError(f"The {name} decoder cannot decode in windows (it takes pitch and noise for the whole decode)")
             graphs = self.decoder_graphs.get(name) or {}
             if graphs:
                 frames = self.decoder_bucket(name, min(frames, max(graphs)))[0]
@@ -441,6 +552,10 @@ class Engine:
                 raise ValueError(f"The {name} decoder's window context must leave frames to keep: {frames} frames, {context} context")
             windows[name] = (frames, context)
         return windows
+
+    def decoder_takes_pitch(self, decoder: str) -> bool:
+        """Whether ``decoder`` is fed pitch and noise beside the latents (``controls.decoders.<name>.inputs`` lists f0)."""
+        return "f0" in (self.decoders.get(decoder, {}).get("inputs") or ())
 
     def delivery_mode_id(self, mode: str | int | None) -> int:
         """A delivery mode's id (``controls.delivery_modes.ids``); the spoken row (0 when the bundle has no table) when none
@@ -540,6 +655,30 @@ class Engine:
         st = np.where(st < bottom, bottom - knee * np.tanh((bottom - st) / knee), st)
         return np.stack([(st - float(p["center"])) / float(p["scale"]), contour[1].astype(np.float64)]).astype(np.float32)
 
+    def speech_pitch(self, contour: np.ndarray, voice: str, shift: float = 0.0) -> np.ndarray:
+        """Pitch contour [2, T] -> Hz per latent frame [T] for a decoder that takes pitch: the pitch line the flow was given
+        (shifted, then soft-limited inside the voice's edges), continuous through unvoiced frames; the voicing channel is
+        not used (``controls.decoders.<name>.f0.speech``)."""
+        p, rule = self.pitch, (self.f0_rule or {}).get("speech") or {}
+        scale, center = float(rule.get("scale", p["scale"])), float(rule.get("center", p["center"]))
+        st = contour[0].astype(np.float64) * float(p["scale"]) + float(p["center"]) + float(shift)
+        low, high = (float(e) for e in p["edges"][voice])
+        knee = min(float(p["knee"]), (high - low) / 4)
+        top, bottom = high - knee, low + knee
+        st = np.where(st > top, top + knee * np.tanh((st - top) / knee), st)
+        st = np.where(st < bottom, bottom - knee * np.tanh((bottom - st) / knee), st)
+        line = ((st - float(p["center"])) / float(p["scale"])).astype(np.float32)   # channel 0 of the contour the flow was given
+        return (float(rule.get("reference_hz", 100.0)) * 2.0 ** ((line.astype(np.float64) * scale + center) / 12.0)).astype(np.float32)
+
+    def sung_pitch(self, contour: np.ndarray) -> np.ndarray:
+        """A sung contour or score melody [T, 3] (pitch as (MIDI - 60) / 24, any, sounding flag) -> Hz per latent frame [T],
+        0 where the flag is not set (``controls.decoders.<name>.f0.sung``)."""
+        rule = (self.f0_rule or {}).get("sung") or {}
+        scale, center = float(rule.get("pitch_scale", 24.0)), float(rule.get("midi_center", 60.0))
+        c = np.asarray(contour, np.float64).reshape(-1, 3)
+        hz = float(rule.get("reference_hz", 440.0)) * 2.0 ** ((c[:, 0] * scale + center - A4_MIDI) / 12.0)
+        return np.where(c[:, 2] > 0.5, hz, 0.0).astype(np.float32)
+
     def identity_feeds(self, voice_row: int) -> dict[str, np.ndarray]:
         """{identity_reference: the voice's fixed vector} on a v5 bundle, {} otherwise."""
         if not self.v5:
@@ -580,7 +719,8 @@ class Engine:
                             durations: list[int] | None = None, voice_row: int | None = None, pitch_noise: np.ndarray | None = None,
                             pitch_steps: int | None = None, pitch_sampler: str | None = None, melody: np.ndarray | None = None,
                             delivery_mode: int | str | None = None, guidance: float = 1.0, pitch_prefix: np.ndarray | None = None,
-                            guidance_until: float | None = None) -> SentenceResult:
+                            guidance_until: float | None = None, contour: np.ndarray | None = None,
+                            creak_rule: bool | None = None) -> SentenceResult:
         """``delivery``: (values, present[, pitch shift in semitones]) from delivery_inputs. ``voice_row``: the duration / flow
         voice row; defaults to the voice index. The pitch predictor draws its noise from ``rng`` before the flow does.
 
@@ -592,6 +732,11 @@ class Engine:
         (``SentenceResult.contour`` of the targets before, joined); the predictor continues from its tail. ``guidance`` > 1 contrasts the melody and mode against both switched off
         (v = v_off + guidance * (v_on - v_off), classifier-free guidance; off = no melody and the spoken row); 1 runs the
         flow once per evaluation. ``guidance_until``: flow time (0 to 1) from which evaluations run unguided; None guides all.
+
+        v5_2 bundles: ``contour`` is a sung target's pitch contour [T, 3] in the melody layout, fed to the flow beside the
+        score's ``melody`` (None: zeros, singing from the score alone) and the source of the decoder's pitch; speech feeds
+        zeros. ``creak_rule``: whether the bundle's creak rule (``controls.creak_rule``) is applied to this target's sampled
+        contour; None takes the bundle's default. It applies to spoken targets only, and only on a bundle that declares it.
         """
         voice_id = self.voice_index(voice) if voice_row is None else int(voice_row)
         language_id = self.language_index(language)
@@ -605,6 +750,12 @@ class Engine:
             melody = np.asarray(melody, np.float32)
             if melody.shape != (length, 3):
                 raise ValueError(f"melody must be [{length}, 3] (one row per latent frame); got {melody.shape}")
+        if contour is not None:
+            if melody is None or not self.v5_2:
+                raise ValueError("contour is the pitch contour of a sung target (one with a melody) on a bundle whose flow takes one")
+            contour = np.asarray(contour, np.float32)
+            if contour.shape != (length, 3):
+                raise ValueError(f"contour must be [{length}, 3] (one row per latent frame); got {contour.shape}")
         frames, vector_name, _ = self.bucket(length)
         target = [self.phone_to_id[p] for p in sentence.phones]
         events = frame_events(sentence.phones, durations, sentence.word_starts,
@@ -635,6 +786,8 @@ class Engine:
         rng = rng if rng is not None else np.random.default_rng()
         expanded_melody = np.zeros((1, frames, 3), np.float32)
         rendered = None
+        latent_pitch: np.ndarray | None = None
+        creak: dict[str, Any] | None = None
         pitch_prefix_used = 0
         if melody is None:
             if pitch_noise is None:
@@ -652,16 +805,30 @@ class Engine:
                         pitch_prefix_used = int(tail.shape[-1])
                 pitch_feeds.update(prefix_latents=contour_prefix, prefix_mask=contour_mask)
                 pitch_feeds[DELIVERY_MODE_INPUT] = _scalar(mode_id)
-            contour = self._integrate(self.pitch_graphs[frames], np.asarray(pitch_noise, np.float32).reshape(2, length), frames, mask,
+            sampled = self._integrate(self.pitch_graphs[frames], np.asarray(pitch_noise, np.float32).reshape(2, length), frames, mask,
                                       pitch_feeds, int(pitch_steps or self.pitch_steps),
                                       str(pitch_sampler or self.pitch_sampler).lower() == "heun")
-            expanded_melody[0, :length] = self.melody(contour, voice, shift)
-            rendered = self.rendered_contour(contour, voice)
+            if self.creak_rule is not None and mode_id in self.creak_rows and (self.creak_default if creak_rule is None else creak_rule):
+                rule = self.creak_rule
+                sampled, creak = creak_trim(sampled, sentence.phones, durations, target=float(rule["target"]),
+                                            min_median_st=float(rule["min_median_st"]), sonorant_chars=str(rule["sonorant_chars"]),
+                                            scale=float(self.pitch["scale"]), center=float(self.pitch["center"]),
+                                            voiced_threshold=float(self.pitch["voiced_threshold"]))
+            expanded_melody[0, :length] = self.melody(sampled, voice, shift)
+            rendered = self.rendered_contour(sampled, voice)
+            if self.f0_rule is not None:
+                latent_pitch = self.speech_pitch(sampled, voice, shift)
         else:
             expanded_melody[0, :length] = melody
+            if self.f0_rule is not None:   # the contour the flow is given, else the score's own melody
+                latent_pitch = self.sung_pitch(melody if contour is None else contour)
         feeds = dict(common, span_context_hidden=hidden, prefix_latents=prefix_latents, prefix_mask=prefix_mask, expanded_melody=expanded_melody)
         if self.feeds_delivery_mode:
             feeds[DELIVERY_MODE_INPUT] = _scalar(mode_id)
+        if self.v5_2:
+            feeds[CONTOUR_INPUT] = np.zeros((1, frames, 3), np.float32)
+            if contour is not None:
+                feeds[CONTOUR_INPUT][0, :length] = contour
         x = np.zeros((1, self.latent_dim, frames), np.float32)
         if noise is None:
             noise = rng.standard_normal((self.latent_dim, length)).astype(np.float32) * float(noise_scale)
@@ -674,6 +841,8 @@ class Engine:
         # Guidance contrasts the conditioned velocity with the melody and mode switched off; it needs the stepped graph.
         guided = float(guidance) != 1.0 and (melody is not None or mode_id != self.spoken_mode)
         off = dict(feeds, expanded_melody=np.zeros_like(expanded_melody)) if guided else None
+        if off is not None and self.v5_2:
+            off[CONTOUR_INPUT] = np.zeros_like(feeds[CONTOUR_INPUT])
         if off is not None and self.feeds_delivery_mode:
             off[DELIVERY_MODE_INPUT] = _scalar(self.spoken_mode)
         fused = flows.get(frames) if (str(sampler).lower(), int(steps)) == self.fused_flow and not guided else None
@@ -705,7 +874,12 @@ class Engine:
             metadata.update(delivery_mode=mode_id, melody_source="pitch_predictor" if melody is None else "score", guidance=float(guidance))
         if self.v5:
             metadata.update(pitch_prefix_frames=pitch_prefix_used)
-        return SentenceResult(latents=x[0, :, :length].copy(), durations=durations, bucket=frames, metadata=metadata, contour=rendered)
+        if self.v5_2 and melody is not None:
+            metadata.update(contour_source="score" if contour is None else "contour")
+        if creak is not None:
+            metadata.update(creak_rule=creak)
+        return SentenceResult(latents=x[0, :, :length].copy(), durations=durations, bucket=frames, metadata=metadata, contour=rendered,
+                              pitch=latent_pitch)
 
     def _integrate(self, graph: str, noise: np.ndarray, frames: int, mask: np.ndarray, feeds: Mapping[str, np.ndarray], steps: int,
                    heun: bool) -> np.ndarray:
@@ -737,12 +911,29 @@ class Engine:
             short = 0
         return per_frame, short
 
-    def decode(self, latents: np.ndarray, *, voice: str, language: str, left: np.ndarray | None = None, decoder: str = "vocos") -> np.ndarray:
-        """Waveform for ``latents`` [24, T], decoded after up to ``decoding.context_frames`` frames of ``left`` context.
-        ``decoder`` names one of ``controls.decoders`` (vocos, the default every bundle has; bigvgan where exported)."""
+    def decode(self, latents: np.ndarray, *, voice: str, language: str, left: np.ndarray | None = None, decoder: str | None = None,
+               pitch: np.ndarray | None = None, left_pitch: np.ndarray | None = None, sung: bool = False,
+               rng: np.random.Generator | None = None) -> np.ndarray:
+        """Waveform for ``latents`` [latent_dim, T], decoded after up to ``decoding.context_frames`` frames of ``left`` context.
+        ``decoder`` names one of ``controls.decoders``; None is the bundle's speech decoder (``default_decoder``: vocos on
+        every bundle that has it).
+
+        A decoder that takes pitch and noise (v5_2) also needs ``pitch``, the Hz per latent frame of ``latents``
+        (``SentenceResult.pitch``), and ``left_pitch``, the same for the frames of ``left``; ``sung`` says the values follow
+        the sung rule (0 = unvoiced) rather than the speech one. Its noise is drawn from ``rng`` (a fresh generator when
+        None), so a seeded generator reproduces the waveform."""
+        decoder = self.default_decoder if decoder is None else decoder
         latents = np.asarray(latents, np.float32).reshape(self.latent_dim, -1)
         context = np.zeros((self.latent_dim, 0), np.float32) if left is None else np.asarray(left, np.float32).reshape(self.latent_dim, -1)
         per_frame, short = self.decoder_rule(decoder)
+        pitched = self.decoder_takes_pitch(decoder)
+        if pitched:
+            if pitch is None or np.asarray(pitch).size != latents.shape[-1]:
+                raise ValueError(f"The {decoder} decoder needs the pitch of the {latents.shape[-1]} frames it decodes (SentenceResult.pitch)")
+            if context.shape[-1] and (left_pitch is None or np.asarray(left_pitch).size != context.shape[-1]):
+                raise ValueError(f"The {decoder} decoder needs the pitch of its left context frames (left_pitch)")
+            pitch = np.asarray(pitch, np.float32).reshape(-1)
+            context_pitch = np.zeros(0, np.float32) if not context.shape[-1] else np.asarray(left_pitch, np.float32).reshape(-1)
         if decoder in self.decoder_windows:
             return self._decode_windowed(latents, context, decoder=decoder, voice=voice, language=language)
         graphs = self.decoder_graphs.get(decoder) or {}
@@ -754,6 +945,9 @@ class Engine:
         keep = min(self.decode_context, max(0, limit - 1 - latents.shape[-1]))
         context = context[:, context.shape[-1] - min(keep, context.shape[-1]):]
         joined = np.concatenate([context, latents], -1)
+        if pitched:
+            return self._decode_pitched(joined, np.concatenate([context_pitch[context_pitch.size - context.shape[-1]:], pitch]),
+                                        context.shape[-1], decoder=decoder, sung=sung, rng=rng)
         # Vocos returns frames * 512 - 256 samples, so keep one spare frame to emit the sentence's last frame in full; a
         # sentence that fills the largest bucket has its last 256 samples padded with silence instead. BigVGAN returns
         # frames * 512 samples and needs no spare frame.
@@ -766,6 +960,29 @@ class Engine:
                           emotion_id=_scalar(0))
         audio = np.asarray(audio, np.float32).reshape(-1)
         start, length = context.shape[-1] * per_frame, latents.shape[-1] * per_frame
+        audio = audio[start:start + length]
+        return np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
+
+    def _decode_pitched(self, joined: np.ndarray, joined_pitch: np.ndarray, context: int, *, decoder: str, sung: bool,
+                        rng: np.random.Generator | None) -> np.ndarray:
+        """decode() through a decoder that takes pitch and noise: ``joined`` [latent_dim, n] (``context`` frames of left
+        context, then the target) with its pitch per latent frame. The block pitch is read off the joined curve, so the
+        target's first block continues from the context's last frame; past the n valid frames the last block's pitch is
+        held and the noise is zero (both ignored by the graph)."""
+        per_frame, _ = self.decoder_rule(decoder)
+        count = joined.shape[-1]
+        frames, graph = self.decoder_bucket(decoder, count)
+        padded = np.zeros((1, self.latent_dim, frames), np.float32)
+        padded[0, :, :count] = joined
+        blocks = sung_block_f0(joined_pitch) if sung else speech_block_f0(joined_pitch)
+        f0 = np.full((1, 2 * frames), blocks[-1] if blocks.size else 0.0, np.float32)
+        f0[0, :blocks.size] = blocks
+        noise = np.zeros((1, frames * per_frame), np.float32)
+        rng = rng if rng is not None else np.random.default_rng()
+        noise[0, :count * per_frame] = rng.standard_normal(count * per_frame).astype(np.float32)
+        audio = np.asarray(self._run(graph, latents=padded, latent_mask=_pad([True] * count, frames, False), f0=f0, noise=noise),
+                           np.float32).reshape(-1)
+        start, length = context * per_frame, (count - context) * per_frame
         audio = audio[start:start + length]
         return np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
 

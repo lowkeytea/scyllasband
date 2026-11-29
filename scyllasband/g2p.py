@@ -23,7 +23,7 @@ from typing import Any, Callable, Mapping
 
 import numpy as np
 
-from .contract import GRAPH_CONTRACTS_V5
+from .contract import GRAPH_CONTRACTS_V5_FAMILY
 from .g2p_phrases import (DEFAULT_G2P_PHRASE_MAX_CHARS, TIGHT_DASH, g2p_phrase_segments, normalize_g2p_phrase_punctuation,
                           punctuation_run_phone_token)
 from .lexicon import Lexicon, has_lowercase, is_word_token, word_spans
@@ -66,7 +66,7 @@ class G2PFrontend:
         bundle_words = load_json(phoneme_dict_path) if phoneme_dict_path is not None and phoneme_dict_path.exists() else {}
         # A v5 model was trained on its own phones for non-verbal sounds ("Uh-uh", "Hmm", "Psst"); earlier models were not.
         self.lexicon = Lexicon(self.phone_to_id, bundle_words if isinstance(bundle_words, Mapping) else {},
-                               nonverbal=controls.get("graph_input_contract") in GRAPH_CONTRACTS_V5)
+                               nonverbal=controls.get("graph_input_contract") in GRAPH_CONTRACTS_V5_FAMILY)
         boundaries = dict(controls.get("word_boundaries") or {})
         self.word_boundary_symbol = str(boundaries.get("g2p_output_symbol", " "))
         fixed = dict(controls.get("fixed_shapes") or {})

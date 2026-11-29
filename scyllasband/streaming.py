@@ -62,6 +62,7 @@ class StreamOptions:
     temperature: float = 1.0
     pause_ms: float = 0.0          # extra silence where the voice, language or delivery changes (and no carry-over there)
     style: str = "spoken"          # a speech style of the bundle (Engine.speech_styles; v5: spoken, rap)
+    creak_rule: bool | None = None   # the bundle's creak rule (controls.creak_rule) on or off; None: the bundle's default
 
 
 SENTENCE_END = frozenset({"<end_stmt>", "<end_question>", "<end_exclaim>", "<ellipsis>"})
@@ -89,6 +90,7 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
             streams[index].previous, streams[index - 1].following = streams[index - 1], streams[index]
     tail: np.ndarray | None = None
     contour_tail: np.ndarray | None = None   # v5: the pitch contour rendered so far in this passage, for the predictor's prefix
+    pitch_tail: np.ndarray | None = None     # the pitch of the frames in ``tail``, for a decoder that takes pitch
     mode = engine.speech_style(options.style)[0]   # the style's row, for the duration, pitch and flow graphs
     for chain, stream in zip(chains, streams):
         values, present, row, resolved = style_delivery(engine, options.style, chain[0])
@@ -96,6 +98,7 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
         if stream.previous is None:   # a new voice or language, or a requested pause: nothing carries over
             tail = None
             contour_tail = None
+            pitch_tail = None
         start = 0
         while True:
             end, sentence, durations = _next_target(engine, stream, start, spoken == 0, delivery, options.speed, row, mode)
@@ -103,18 +106,24 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
             seed = None if options.seed is None else int(options.seed) + chunk.index
             yield StreamingEvent(type="chunk_started", chunk=chunk)
             _progress(progress, f"[scyllasband] {chunk.chunk_id} {chunk.voice}/{chunk.language}: {chunk.text[:80]}")
+            rng = np.random.default_rng(seed)   # the target's noise: the pitch predictor's, the flow's, then the decoder's
             result = engine.synthesize_sentence(sentence, voice=chunk.voice, language=chunk.language, delivery=delivery,
                                                 prefix=tail, steps=options.steps, sampler=options.sampler, speed=options.speed,
-                                                noise_scale=options.temperature, rng=np.random.default_rng(seed), durations=durations,
-                                                voice_row=row, pitch_prefix=contour_tail, delivery_mode=mode)
+                                                noise_scale=options.temperature, rng=rng, durations=durations,
+                                                voice_row=row, pitch_prefix=contour_tail, delivery_mode=mode,
+                                                creak_rule=options.creak_rule)
             if result.contour is not None and engine.pitch_prefix_frames:
                 joined_contour = result.contour if contour_tail is None else np.concatenate([contour_tail, result.contour], -1)
                 contour_tail = joined_contour[:, -engine.pitch_prefix_frames:]
-            audio = engine.decode(result.latents, voice=chunk.voice, language=chunk.language, left=tail)
+            audio = engine.decode(result.latents, voice=chunk.voice, language=chunk.language, left=tail, pitch=result.pitch,
+                                  left_pitch=pitch_tail, rng=rng)
             if previous_chain is not None and previous_chain != chunk.chain_id and options.pause_ms > 0:
                 audio = np.concatenate([np.zeros(int(sample_rate * options.pause_ms / 1000), np.float32), audio])
             joined = result.latents if tail is None else np.concatenate([tail, result.latents], -1)
             tail = joined[:, -max(engine.prefix_frames, engine.decode_context):]
+            if result.pitch is not None:
+                joined_pitch = result.pitch if pitch_tail is None else np.concatenate([pitch_tail, result.pitch])
+                pitch_tail = joined_pitch[-max(engine.prefix_frames, engine.decode_context):]
             previous_chain = chunk.chain_id
             spoken += 1
             if first_audio_ms is None:

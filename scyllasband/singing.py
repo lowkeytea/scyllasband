@@ -30,6 +30,12 @@ holds (``register_floor``). On a v5 bundle the lyrics are also read and timed th
 (:func:`line_phones`, :func:`score_durations`): the whole phrase through the G2P without the non-verbal table, cut back
 into the score's words, each word starting no earlier than the one before it ended, with the English pronoun "I"
 stressed; and a note written ``x`` is a word sung with no pitch.
+
+A v5_2 bundle (a decoder that takes pitch) sings its ``sung`` row, with the other style names as aliases of it, and states
+whether it sings with guidance (``guidance_enabled``; where false every flow step is one call). Its flow can take a pitch
+contour beside the score (``contours`` of :func:`sing`); without one it sings from the score alone, and the decoder's
+pitch is then the score's own melody: each note's pitch on the frames where the note sounds, bridged in a straight line
+across rests and words sung without pitch.
 """
 
 from __future__ import annotations
@@ -66,7 +72,7 @@ STYLE_MODES = {"pop": "sung", "sung": "sung", "ballad": "ballad", "rap": "rap"} 
 STRESSED_PRONOUN = frozenset({"i", "I"})
 STRESSED_PRONOUN_LANGUAGES = frozenset({"en_us", "en_gb"})
 # controls.delivery_modes.singing.guidance_steps -> the flow time from which evaluations run unguided (None: never).
-GUIDANCE_STEPS = {"all": None, "first_half": 0.5}
+GUIDANCE_STEPS = {"all": None, "first_half": 0.5, "none": 0.0}
 _NOTE_INDEX = {"C": 0, "D": 2, "E": 4, "F": 5, "G": 7, "A": 9, "B": 11}
 _NOTE_NAMES = ("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 _REST_NOTES = frozenset({"rest", "-", "r", ""})
@@ -719,11 +725,17 @@ def gate_phrase(audio: np.ndarray, sample_rate: int, *, first: float, last: floa
 
 def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language: str, *, seed: int | None = None,
          steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
-         register: bool = True, transpose: int = 0, progress: TextIO | None = None, **planning: Any) -> "SynthesisResult":
+         register: bool = True, transpose: int = 0, progress: TextIO | None = None,
+         contours: Sequence[np.ndarray | None] | None = None, **planning: Any) -> "SynthesisResult":
     """Render a score as one waveform. ``steps``, ``sampler``, ``decoder`` and ``guidance`` default to the bundle's singing
     settings (``controls.delivery_modes.singing``); on a v4 bundle a preferred decoder the bundle does not carry falls
     back to vocos, on a v5 bundle only when the manifest marks that decoder ``required: false``. ``seed``: phrase ``i``
-    draws from ``seed + i``. Extra keyword arguments go to :func:`plan_song`."""
+    draws from ``seed + i``. Extra keyword arguments go to :func:`plan_song`.
+
+    ``contours`` (v5_2 bundles): a pitch contour per phrase of :func:`plan_song`, each [frames, 3] in the melody layout
+    (pitch as (MIDI - 60) / 24 where voiced, voicing probability, voiced flag) or None; a phrase with one is conditioned
+    on it beside the score and decoded with its pitch, a phrase without is sung from the score alone. A bundle that
+    states ``guidance_enabled: false`` sings without guidance: a ``guidance`` other than 1 is refused."""
     from .runtime import SynthesisResult
     plan = plan_song(score, engine, voice, language, register=register, transpose=transpose, **planning)
     singing = engine.singing
@@ -731,15 +743,24 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
     sampler = str(sampler or singing.get("sampler") or "heun").lower()
     if sampler not in ("heun", "euler"):
         raise ValueError(f"Unsupported sampler {sampler!r}; choose heun or euler")
-    preferred = str(singing.get("decoder") or "vocos")
+    preferred = str(singing.get("decoder") or engine.default_decoder)
     if decoder is None:
         needed = engine.v5 and engine.decoders.get(preferred, {}).get("required") is not False
-        decoder = preferred if engine.decoder_graphs.get(preferred) or needed else "vocos"
+        decoder = preferred if engine.decoder_graphs.get(preferred) or needed else engine.default_decoder
     if not engine.decoder_graphs.get(decoder):
         raise ValueError(f"This bundle has no {decoder!r} decoder; it has {', '.join(k for k, v in engine.decoder_graphs.items() if v)}")
     if guidance is None and engine.v5 and "guidance" not in singing:
         raise ValueError("This bundle states no singing guidance (controls.delivery_modes.singing.guidance); pass guidance")
     guidance = float(singing.get("guidance", 1.0) if guidance is None else guidance)
+    if singing.get("guidance_enabled") is False:
+        if guidance != 1.0:
+            raise ValueError("This bundle sings without guidance (controls.delivery_modes.singing.guidance_enabled is false); "
+                             "leave guidance unset")
+        guidance = 1.0
+    if contours is not None and len(contours) != len(plan.phrases):
+        raise ValueError(f"contours must give one entry per phrase ({len(plan.phrases)}); got {len(contours)}")
+    if contours is not None and not engine.v5_2 and any(c is not None for c in contours):
+        raise ValueError("This bundle's flow takes no pitch contour; it sings from the score alone")
     guidance_steps = str(singing.get("guidance_steps") or "all")
     if guidance_steps not in GUIDANCE_STEPS:
         raise ValueError(f"Unknown controls.delivery_modes.singing.guidance_steps {guidance_steps!r}; "
@@ -757,8 +778,10 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
         rng = np.random.default_rng(None if seed is None else int(seed) + item.index)
         result = engine.synthesize_sentence(item.sentence, voice=voice, language=language, delivery=delivery, steps=steps, sampler=sampler,
                                             rng=rng, durations=item.durations, melody=item.melody, delivery_mode=plan.mode_id,
-                                            guidance=guidance, guidance_until=GUIDANCE_STEPS[guidance_steps])
-        audio = gate_phrase(engine.decode(result.latents, voice=voice, language=language, decoder=decoder), sample_rate,
+                                            guidance=guidance, guidance_until=GUIDANCE_STEPS[guidance_steps],
+                                            contour=None if contours is None else contours[item.index])
+        audio = gate_phrase(engine.decode(result.latents, voice=voice, language=language, decoder=decoder, pitch=result.pitch,
+                                          sung=True, rng=rng), sample_rate,
                             first=phrase.notes[0].start, last=max(n.end for n in phrase.notes if not n.rest))
         offset = int(round(phrase.start * sample_rate))
         if offset < 0:
@@ -766,7 +789,8 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
         count = min(audio.size, song.size - offset)
         song[offset:offset + count] += audio[:count]
         rendered.append(dict(item.to_dict(), bucket=result.bucket, seconds=round(audio.size / sample_rate, 3),
-                             seed=None if seed is None else int(seed) + item.index))
+                             seed=None if seed is None else int(seed) + item.index,
+                             **({"contour_source": result.metadata["contour_source"]} if "contour_source" in result.metadata else {})))
     song = np.clip(song[:int(math.ceil(plan.seconds * sample_rate))], -1.0, 1.0)
     metadata = dict(plan.to_dict(), phrases=rendered, steps=steps, sampler=sampler, decoder=decoder, guidance=guidance, seed=seed,
                     graph_contract=engine.graph_contract)

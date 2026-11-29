@@ -35,6 +35,7 @@ class SynthesisRequest:
     temperature: float = 1.0
     normalize_text: bool = True
     style: str = "spoken"             # a speech style of the bundle (v5: spoken, or rap, which takes no intensity or pace)
+    creak_rule: bool | None = None    # the bundle's creak rule (controls.creak_rule) on or off; None = the bundle's default
 
 
 @dataclass(frozen=True)
@@ -151,7 +152,11 @@ class ScyllasBandRuntime:
 
     # --- synthesis ----------------------------------------------------------------------------------------------------
     def stream_options(self, *, steps: int | None = None, sampler: str | None = None, speed: float = 1.0, seed: int | None = None,
-                       temperature: float = 1.0, pause_ms: float = 0.0, style: str | None = None) -> StreamOptions:
+                       temperature: float = 1.0, pause_ms: float = 0.0, style: str | None = None,
+                       creak_rule: bool | None = None) -> StreamOptions:
+        """``creak_rule``: whether a bundle's creak rule (``controls.creak_rule``, which shortens the unvoiced stretches the
+        pitch predictor puts inside vowels) is applied to spoken targets; None keeps the bundle's default, and a bundle
+        without the rule ignores it."""
         sampler = (sampler or self.default_sampler).lower()
         if sampler not in SUPPORTED_SAMPLERS:
             raise ValueError(f"Unsupported sampler {sampler!r}; choose one of {', '.join(SUPPORTED_SAMPLERS)}")
@@ -160,7 +165,8 @@ class ScyllasBandRuntime:
         style = "spoken" if style is None else str(style).strip().lower()
         self.engine.speech_style(style)   # an unknown or sung style is refused before anything is spoken
         return StreamOptions(steps=int(steps or self.default_steps), sampler=sampler, speed=float(speed), seed=seed,
-                             temperature=float(temperature), pause_ms=float(pause_ms), style=style)
+                             temperature=float(temperature), pause_ms=float(pause_ms), style=style,
+                             creak_rule=None if creak_rule is None else bool(creak_rule))
 
     def _styled(self, plan: SynthesisPlan, options: StreamOptions) -> SynthesisPlan:
         """``plan`` once every chain's delivery is checked against the style (rap takes no intensity or pace)."""
@@ -174,7 +180,7 @@ class ScyllasBandRuntime:
         if not plan.chunks:
             raise ValueError("Nothing to speak: the text has no words")
         options = self.stream_options(steps=request.steps, sampler=request.sampler, speed=request.speed, seed=request.seed,
-                                      temperature=request.temperature, style=request.style)
+                                      temperature=request.temperature, style=request.style, creak_rule=request.creak_rule)
         audio, sample_rate, metadata = render_plan(self.engine, self._styled(plan, options), options, progress=progress)
         metadata.update(backend=self.backend, bundle_dir=str(self.bundle_dir), voice_id=request.voice_id,
                         language=plan.chunks[0].language,
@@ -208,11 +214,11 @@ class ScyllasBandRuntime:
 
     def sing(self, score: Mapping[str, Any], voice_id: str, language: str | None = None, *, seed: int | None = None,
              steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
-             register: bool = True, transpose: int = 0, progress: TextIO | None = None) -> SynthesisResult:
+             register: bool = True, transpose: int = 0, progress: TextIO | None = None, **planning: Any) -> SynthesisResult:
         """Sing a melody score (``text``, ``bpm``, ``style``, ``notes``; see :mod:`scyllasband.singing`) with a voice.
-        ``steps``, ``sampler`` and ``decoder`` default to the bundle's singing settings (Heun, 8 steps, BigVGAN where
-        exported); ``transpose`` adds semitones to the whole score, then ``register`` moves it by octaves into the voice's
-        sung range."""
+        ``steps``, ``sampler``, ``decoder`` and ``guidance`` default to the bundle's singing settings
+        (``controls.delivery_modes.singing``); ``transpose`` adds semitones to the whole score, then ``register`` moves it
+        by octaves into the voice's sung range. Further keyword arguments go to :func:`scyllasband.singing.sing`."""
         from .singing import sing as sing_score
         if not self.supports_singing:
             raise ValueError("Singing needs a v4 bundle with delivery modes; this bundle is spoken only. Download a current model: "
@@ -221,7 +227,7 @@ class ScyllasBandRuntime:
             raise ValueError(f"Unsupported sampler {sampler!r}; choose one of {', '.join(SUPPORTED_SAMPLERS)}")
         language = self.resolve_language_for_voice(voice_id, language)
         result = sing_score(self.engine, score, voice_id, language, seed=seed, steps=steps, sampler=sampler, decoder=decoder,
-                            guidance=guidance, register=register, transpose=transpose, progress=progress)
+                            guidance=guidance, register=register, transpose=transpose, progress=progress, **planning)
         result.metadata.update(backend=self.backend, bundle_dir=str(self.bundle_dir), voice_id=voice_id, engine="python", noise=PYTHON_NOISE)
         return result
 
@@ -235,7 +241,8 @@ class ScyllasBandRuntime:
         return dict(backend=self.backend, bundle_dir=str(self.bundle_dir), voices=self.available_voices(),
                     buckets=[b[0] for b in self.engine.buckets], sessions=sorted(self.engine._sessions),
                     graph_contract=self.engine.graph_contract, singing=self.supports_singing, speech_styles=self.speech_styles(),
-                    decoders=sorted(name for name, graphs in self.engine.decoder_graphs.items() if graphs))
+                    decoders=sorted(name for name, graphs in self.engine.decoder_graphs.items() if graphs),
+                    **({} if self.engine.creak_rule is None else dict(creak_rule=self.engine.creak_default)))
 
 
 def _compute_units(bundle_dir: Path, backend: str, requested: str | Mapping[str, str] | None) -> str | Mapping[str, str]:
