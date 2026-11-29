@@ -21,9 +21,11 @@ from test_runtime import _FakeGraphs
 from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle
 
 HOP = 512
-DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="style_id", ids=dict(spoken=0, sung=1), default="spoken",
-                      aliases=dict(pop="sung", ballad="sung", rock="sung"), duration_styles_trained=["spoken"],
-                      pitch_styles_trained=["spoken"], controls_absent=dict(styles=[]),
+# Rap is row 9 on the duration and pitch graphs and row 2 on the flow graph; the sung row belongs to the flow alone.
+DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="style_id", ids=dict(spoken=0, rap=9),
+                      flow_ids=dict(spoken=0, sung=1, rap=2), default="spoken",
+                      aliases=dict(pop="sung", ballad="sung", rock="sung"), duration_styles_trained=["spoken", "rap"],
+                      pitch_styles_trained=["spoken", "rap"], controls_absent=dict(styles=["rap"]),
                       singing=dict(modes=["sung"], decoder="pulse", guidance=1.0, guidance_enabled=False, guidance_steps="none",
                                    sampler="heun", steps=2, register_floor=None))
 DECODERS = dict(pulse=dict(component="vocoder", default=True, inputs=list(VOCODER_INPUTS_V5_2), samples_per_frame=HOP,
@@ -292,12 +294,40 @@ class SpeechV52Test(unittest.TestCase):
         self.assertEqual(len(_calls(engine, "pitch_estimator")), 10)      # Heun: two
         self.assertEqual([result.metadata["chunks"][0][k] for k in ("steps", "sampler", "pitch_steps", "pitch_sampler")], [3, "euler", 5, "heun"])
 
-    def test_only_the_spoken_style_is_spoken(self):
-        engine = _engine()
-        self.assertEqual(engine.speech_styles, ("spoken",))
-        for style, message in (("sung", "sung style"), ("rap", "cannot be spoken")):
-            with self.assertRaisesRegex(ValueError, message):
-                engine.speech_style(style)
+    def test_rap_takes_its_own_row_on_each_graph(self):
+        engine = _engine(**WIDE)
+        self.assertEqual(engine.speech_styles, ("spoken", "rap"))
+        self.assertEqual((engine.speech_style("rap"), engine.flow_rows), ((9, False), {0: 0, 9: 2}))
+        with self.assertRaisesRegex(ValueError, "sung style"):
+            engine.speech_style("sung")
+        event = _stream(engine, "wow wow wow.", seed=1, style="rap")[0]
+        self.assertEqual([c["style_id"].tolist() for c in _calls(engine, "duration_predictor")][-1], [9])
+        self.assertEqual({c["delivery_mode_id"].tolist()[0] for c in _calls(engine, "pitch_estimator")}, {9})
+        flows = _calls(engine, "vector_estimator")
+        self.assertEqual({c["delivery_mode_id"].tolist()[0] for c in flows}, {2})
+        self.assertFalse(any(c["delivery_present"].any() or c[CONTOUR_INPUT].any() for c in flows))
+        self.assertEqual((event.metadata["delivery_mode"], event.metadata["flow_delivery_mode"]), (9, 2))
+        self.assertNotIn("creak_rule", event.metadata)                      # the rule is for the spoken style
+        self.assertEqual(event.audio.shape, (event.metadata["latent_frames"] * HOP,))
+        self.assertNotIn("flow_delivery_mode", _stream(engine, "wow wow wow.", seed=1)[0].metadata)
+        plan = plan_records(records_from_text("wow wow wow.", voice="scylla", language=None, intensity=1.0),
+                            resolve_language=lambda voice, language: "en_us")
+        runtime = ScyllasBandRuntime(engine, bundle_dir=engine.bundle_dir, backend="onnx")
+        with self.assertRaisesRegex(ValueError, "without intensity and pace"):
+            runtime._styled(plan, runtime.stream_options(style="rap"))
+
+    def test_a_flow_table_must_cover_the_speech_styles(self):
+        def no_rap_row(manifest):
+            del manifest["controls"]["delivery_modes"]["flow_ids"]["rap"]
+
+        def no_table(manifest):
+            del manifest["controls"]["delivery_modes"]["flow_ids"]
+        with self.assertRaisesRegex(ValueError, "no flow row"):
+            _engine(mutate=no_rap_row)
+        same = _engine(mutate=no_table, **WIDE)                             # without the table every graph takes the row of ids
+        _stream(same, "wow wow wow.", seed=1, style="rap")
+        self.assertEqual({c["delivery_mode_id"].tolist()[0] for c in _calls(same, "vector_estimator")}, {9})
+        self.assertEqual(singing_styles(_engine()), ["sung", "pop", "ballad", "rock"])   # rap is spoken, never a score style
 
 
 class SingingV52Test(unittest.TestCase):

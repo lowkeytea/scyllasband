@@ -73,6 +73,7 @@ MIN_TARGET_PHONES_V5 = 12
 # A dash typed with no spaces around it ("a—dream") interrupts the word before it: its pause lasts at least this long.
 TIGHT_DASH_PAUSE_SECONDS, LATENT_SAMPLE_RATE = 0.3, 24000
 A4_MIDI = 69.0   # the MIDI note of the sung pitch reference (440 Hz)
+FLOW_IDS_KEY = "flow_ids"   # controls.delivery_modes: {style: its row on the flow graph} where that differs from ids
 
 
 def speech_block_f0(latent_hz: np.ndarray) -> np.ndarray:
@@ -367,6 +368,10 @@ class Engine:
         self.pause_mark: str | None = None
         modes = controls.get("delivery_modes") or {}
         self.delivery_modes: dict[str, int] = ({str(k): int(v) for k, v in (modes.get("ids") or {}).items()} if modes.get("enabled") else {})
+        # v5_2: a style the flow alone has a row for (the sung row) is listed in flow_ids only; it takes that row.
+        if modes.get("enabled") and isinstance(modes.get(FLOW_IDS_KEY), Mapping):
+            for name, row in modes[FLOW_IDS_KEY].items():
+                self.delivery_modes.setdefault(str(name), int(row))
         self.singing: dict[str, Any] = dict(modes.get("singing") or {}) if modes.get("enabled") else {}
         self.spoken_mode = int(self.delivery_modes.get("spoken", 0))
         # The styles speech may ask for: the rows the duration and pitch graphs were trained on (v5); spoken alone before.
@@ -382,6 +387,16 @@ class Engine:
                                  + (f", with no row for {', '.join(unknown)}" if unknown else ""))
             pitched = modes.get("pitch_styles_trained")   # the pitch graph's own list, where the bundle gives one
             self.speech_styles = tuple(style for style in trained if pitched is None or style in pitched)
+        # v5_2: a speech style may be one row on the duration and pitch graphs (ids) and another on the flow graph
+        # (controls.delivery_modes.flow_ids {style: row}, which also holds the rows only the flow has): {duration and pitch
+        # row: flow row} of the speech styles.
+        self.flow_rows: dict[int, int] = {}
+        flow_ids = modes.get(FLOW_IDS_KEY) if modes.get("enabled") else None
+        if isinstance(flow_ids, Mapping):
+            missing = [style for style in self.speech_styles if style not in flow_ids]
+            if missing:
+                raise ValueError(f"This bundle gives no flow row (controls.delivery_modes.{FLOW_IDS_KEY}) for {', '.join(missing)}")
+            self.flow_rows = {int(self.delivery_modes[style]): int(flow_ids[style]) for style in self.speech_styles}
         # Speech styles trained with the intensity and pace slots absent (the score-free rap rows).
         self.uncontrolled_styles = frozenset(str(style) for style in (modes.get("controls_absent") or {}).get("styles") or ())
         self.decoders = {str(k): dict(v) for k, v in (controls.get("decoders") or DEFAULT_DECODERS).items()}
@@ -823,8 +838,10 @@ class Engine:
             if self.f0_rule is not None:   # the contour the flow is given, else the score's own melody
                 latent_pitch = self.sung_pitch(melody if contour is None else contour)
         feeds = dict(common, span_context_hidden=hidden, prefix_latents=prefix_latents, prefix_mask=prefix_mask, expanded_melody=expanded_melody)
+        # The flow's own row of a spoken target's style, where the bundle numbers it apart from the duration and pitch graphs'.
+        flow_mode_id = self.flow_rows.get(mode_id, mode_id) if melody is None else mode_id
         if self.feeds_delivery_mode:
-            feeds[DELIVERY_MODE_INPUT] = _scalar(mode_id)
+            feeds[DELIVERY_MODE_INPUT] = _scalar(flow_mode_id)
         if self.v5_2:
             feeds[CONTOUR_INPUT] = np.zeros((1, frames, 3), np.float32)
             if contour is not None:
@@ -874,6 +891,8 @@ class Engine:
             metadata.update(delivery_mode=mode_id, melody_source="pitch_predictor" if melody is None else "score", guidance=float(guidance))
         if self.v5:
             metadata.update(pitch_prefix_frames=pitch_prefix_used)
+        if flow_mode_id != mode_id:
+            metadata.update(flow_delivery_mode=flow_mode_id)
         if self.v5_2 and melody is not None:
             metadata.update(contour_source="score" if contour is None else "contour")
         if creak is not None:
