@@ -177,6 +177,11 @@ ScyllasBandStatus scyllasband_runtime_create(const ScyllasBandRuntimeOptions* op
         info.set("delivery", engine.delivery_info());
         info.set("graph_contract", Json(engine.graph_contract()));
         info.set("speech_styles", Json::array_of(engine.speech_styles()));
+        std::vector<std::string> without_controls;   // speech styles trained with neither intensity nor pace (they refuse both)
+        for (const std::string& style : engine.speech_styles()) {
+            if (!engine.speech_style(style).second) without_controls.push_back(style);
+        }
+        info.set("speech_styles_without_controls", Json::array_of(without_controls));
         if (engine.creak_rule()) {
             Json creak{Json::Object{}};
             creak.set("default", Json(engine.creak_rule()->on_by_default));

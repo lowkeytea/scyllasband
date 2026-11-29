@@ -123,9 +123,11 @@ SCYLLASBAND_API void scyllasband_runtime_destroy(ScyllasBandRuntime* runtime);
 /* {"backend", "accelerator", "sample_rate", "release_id", "default_voice", "voices": [{"id", "languages", "default_language"}],
    "delivery": {"ranges": {control: [low, high]}, "defaults": {voice: {control: value}}, "units": {control: unit}},
    "graph_contract", "speech_styles": [style] (what scyllasband_synthesize_records_style_stream may speak in; "spoken" on
-   every bundle), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
+   every bundle), "speech_styles_without_controls": [style] (the speech styles trained with neither intensity nor pace: a
+   record in one of them that sets either is refused; a pitch shift is fine), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
    scyllasband_set_creak_rule), "edge_silence": {"default": true or false, "styles": [style]} (only on a bundle that declares
-   an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "decoders", "default_decoder", "sampler", "steps", "guidance",
+   an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "style_modes": {style: mode} (the mode each
+   score style sings in; styles that share a mode are names of one style), "decoders", "default_decoder", "sampler", "steps", "guidance",
    "voice_midi_center": {voice: MIDI pitch}, "register_band": [below, above] (semitones around the centre the register aims
    for), "max_phrase_seconds", and "guidance_steps" and "register_floor" where the bundle states them}} ("singing" has
    supported = false on spoken-only bundles). Owned by the runtime. */

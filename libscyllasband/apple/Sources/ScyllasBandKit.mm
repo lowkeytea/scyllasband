@@ -36,6 +36,14 @@ SBScyllasBandErrorCode error_code(ScyllasBandStatus status) {
     }
 }
 
+NSArray<NSString *> *string_array(id value) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (id item in [value isKindOfClass:NSArray.class] ? value : @[]) {
+        if ([item isKindOfClass:NSString.class]) [out addObject:item];
+    }
+    return out.copy;
+}
+
 id json_object(const char *text) {
     if (text == nullptr || text[0] == '\0') return nil;
     NSData *data = [NSData dataWithBytes:text length:std::strlen(text)];
@@ -177,6 +185,12 @@ NSNumber *_Nullable json_number(id value) {
         };
         _supported = [info[@"supported"] isKindOfClass:NSNumber.class] && [info[@"supported"] boolValue];
         _styles = strings(info[@"styles"]);
+        NSMutableDictionary<NSString *, NSString *> *modes = [NSMutableDictionary dictionary];
+        NSDictionary *givenModes = [info[@"style_modes"] isKindOfClass:NSDictionary.class] ? info[@"style_modes"] : @{};
+        for (NSString *style in givenModes) {
+            if ([style isKindOfClass:NSString.class] && [givenModes[style] isKindOfClass:NSString.class]) modes[style] = givenModes[style];
+        }
+        _styleModes = modes.copy;
         _decoders = strings(info[@"decoders"]);
         _defaultDecoder = [info[@"default_decoder"] isKindOfClass:NSString.class] ? info[@"default_decoder"] : @"vocos";
         _hasBigVGAN = [_decoders containsObject:@"bigvgan"];
@@ -246,6 +260,16 @@ NSNumber *_Nullable json_number(id value) {
         _voices = voices.copy;
         _defaultVoice = [json[@"default_voice"] isKindOfClass:NSString.class] ? json[@"default_voice"] : (voices.firstObject.identifier ?: @"");
         _graphContract = [json[@"graph_contract"] isKindOfClass:NSString.class] ? json[@"graph_contract"] : @"";
+        NSArray<NSString *> *styles = string_array(json[@"speech_styles"]);
+        _speechStyles = styles.count ? styles : @[@"spoken"];
+        _speechStylesWithoutControls = string_array(json[@"speech_styles_without_controls"]);
+        NSDictionary *creak = [json[@"creak_rule"] isKindOfClass:NSDictionary.class] ? json[@"creak_rule"] : nil;
+        _hasCreakRule = creak != nil;
+        _creakRuleDefault = [creak[@"default"] isKindOfClass:NSNumber.class] && [creak[@"default"] boolValue];
+        NSDictionary *edges = [json[@"edge_silence"] isKindOfClass:NSDictionary.class] ? json[@"edge_silence"] : nil;
+        _hasEdgeSilence = edges != nil;
+        _edgeSilenceDefault = [edges[@"default"] isKindOfClass:NSNumber.class] && [edges[@"default"] boolValue];
+        _edgeSilenceStyles = string_array(edges[@"styles"]);
         _singing = [[SBScyllasBandSingingInfo alloc] initWithJSON:json[@"singing"]];
         if (_sampleRate <= 0 || _voices.count == 0) return nil;
     }
@@ -281,6 +305,7 @@ NSNumber *_Nullable json_number(id value) {
     copy.steps = self.steps;
     copy.speed = self.speed;
     copy.normalizeText = self.normalizeText;
+    copy.style = self.style;
     return copy;
 }
 
@@ -305,6 +330,7 @@ NSNumber *_Nullable json_number(id value) {
     copy.steps = self.steps;
     copy.guidance = self.guidance;
     copy.decoder = self.decoder;
+    copy.decoderName = self.decoderName;
     copy.transpose = self.transpose;
     copy.usesRegister = self.usesRegister;
     return copy;
@@ -432,6 +458,11 @@ ScyllasBandSingRequest native_sing_request(SBScyllasBandSingRequest *request, NS
         case SBScyllasBandSingingDecoderVocos: native.decoder = "vocos"; break;
         default: native.decoder = nullptr; break;
     }
+    if (request.decoderName.length) {
+        NSString *name = request.decoderName.copy;
+        [holder addObject:name];
+        native.decoder = name.UTF8String;
+    }
     native.transpose = static_cast<int32_t>(request.transpose);
     native.use_register = request.usesRegister ? 1 : 0;
     return native;
@@ -525,7 +556,28 @@ BOOL valid_sing_request(SBScyllasBandSingRequest *request, NSError **error) {
         native.has_seed = 1;
     }
     StreamContext context{chunkStarted, audioChunk};
-    const ScyllasBandStatus status = scyllasband_synthesize_stream(_runtime, &native, forward_event, &context);
+    NSString *style = [request.style stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+    ScyllasBandStatus status;
+    if (style.length == 0 || [style isEqualToString:@"spoken"]) {
+        status = scyllasband_synthesize_stream(_runtime, &native, forward_event, &context);
+    } else {
+        // A style other than plain speech goes through the styled records call, as one record.
+        NSMutableDictionary *record = [@{@"text": request.text, @"voice": request.voiceIdentifier} mutableCopy];
+        if (request.language.length) record[@"language"] = request.language;
+        if (delivery.length) record[@"delivery"] = delivery;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:@[record] options:0 error:nil];
+        __attribute__((objc_precise_lifetime)) NSString *records = data ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : nil;
+        if (records == nil) return fail(error, SBScyllasBandErrorInvalidArgument, @"The request could not be encoded.");
+        ScyllasBandRecordsRequest styled;
+        scyllasband_records_request_init(&styled);
+        styled.records_json = records.UTF8String;
+        styled.speed = native.speed;
+        styled.steps = native.steps;
+        styled.seed = native.seed;
+        styled.has_seed = native.has_seed;
+        styled.normalize_text = native.normalize_text;
+        status = scyllasband_synthesize_records_style_stream(_runtime, &styled, style.UTF8String, forward_event, &context);
+    }
     if (status == SCYLLASBAND_OK) return YES;
     return fail(error, error_code(status), status == SCYLLASBAND_ERROR_CANCELLED ? @"Synthesis was cancelled." : last_error_or(@"Synthesis failed."));
 }
@@ -623,6 +675,16 @@ BOOL valid_sing_request(SBScyllasBandSingRequest *request, NSError **error) {
     const char *name = decoder == SBScyllasBandSingingDecoderBigVGAN ? "bigvgan" : decoder == SBScyllasBandSingingDecoderVocos ? "vocos" : nullptr;
     const ScyllasBandStatus status = scyllasband_warmup_singing(_runtime, voiceIdentifier.UTF8String, name);
     return status == SCYLLASBAND_OK ? YES : fail(error, error_code(status), last_error_or(@"Singing warm-up failed."));
+}
+
+- (BOOL)setCreakRule:(SBScyllasBandRuleSetting)setting error:(NSError **)error {
+    const ScyllasBandStatus status = scyllasband_set_creak_rule(_runtime, static_cast<int32_t>(setting));
+    return status == SCYLLASBAND_OK ? YES : fail(error, error_code(status), last_error_or(@"The creak rule could not be set."));
+}
+
+- (BOOL)setEdgeSilence:(SBScyllasBandRuleSetting)setting error:(NSError **)error {
+    const ScyllasBandStatus status = scyllasband_set_edge_silence(_runtime, static_cast<int32_t>(setting));
+    return status == SCYLLASBAND_OK ? YES : fail(error, error_code(status), last_error_or(@"The edge-silence rule could not be set."));
 }
 
 - (void)requestCancellation {

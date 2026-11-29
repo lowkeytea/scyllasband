@@ -691,6 +691,9 @@ void singing_suite(const Json& fixture) {
         expect(info.get("supported").boolean() && strings(info.get("styles")) == std::vector<std::string>{"pop", "sung", "ballad"} &&
                    strings(info.get("decoders")) == std::vector<std::string>{"bigvgan", "vocos"} && info.get("default_decoder").str() == "bigvgan",
                "singing info " + info.dump());
+        const Json& modes = info.get("style_modes");
+        expect(modes.get("pop").str() == modes.get("sung").str() && modes.get("ballad").str() != modes.get("pop").str(),
+               "v4 style modes: pop and sung are one mode, ballad another " + modes.dump());
         std::vector<FakeCall> log;
         auto spoken = fake_engine(v3, bundles.get("v3"), &log);
         expect(!singing_info(*spoken).get("supported").boolean() && strings(singing_info(*spoken).get("decoders")) == std::vector<std::string>{"vocos"},
@@ -1163,6 +1166,9 @@ void v5_suite(const Json& fixture) {
         expect(strings(info.get("styles")) == strings(fixture.get("styles").get("sung_default")) && info.get("default_decoder").str() == "bigvgan" &&
                    info.get("guidance").num() == 3.0,
                "v5 singing info " + info.dump());
+        bool every_style_has_a_mode = true;
+        for (const std::string& style : strings(info.get("styles"))) every_style_has_a_mode &= !info.get("style_modes").get(style).str().empty();
+        expect(every_style_has_a_mode, "v5 style modes name every style " + info.get("style_modes").dump());
         expect(singing_info(*open("sung_wave_needed")).get("default_decoder").str() == "wave" &&
                    singing_info(*open("sung_wave_spare")).get("default_decoder").str() == "vocos" &&
                    singing_info(*open("sung_floor")).get("register_floor").integer() == 41,

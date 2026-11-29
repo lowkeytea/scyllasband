@@ -183,6 +183,11 @@ Json singing_info(Engine& engine) {
     out.set("graph_contract", Json(engine.graph_contract()));
     const SingingControls& singing = engine.singing();
     out.set("styles", Json::array_of(engine.supports_singing() ? singing_styles(singing) : std::vector<std::string>{}));
+    Json style_modes{Json::Object{}};   // the mode each score style sings in: styles sharing a mode are names of one style
+    if (engine.supports_singing()) {
+        for (const auto& [style, mode] : style_table(singing)) style_modes.set(style, Json(mode));
+    }
+    out.set("style_modes", style_modes);
     out.set("decoders", Json::array_of(engine.available_decoders()));
     if (engine.supports_singing()) {
         EngineSongFrontend frontend(engine);

@@ -87,20 +87,29 @@ FOUNDATION_EXPORT SBScyllasBandDeliveryControl const SBScyllasBandDeliveryContro
 
 /** The waveform decoder a sung score renders through. */
 typedef NS_ENUM(NSInteger, SBScyllasBandSingingDecoder) {
-    /** The bundle's singing decoder: BigVGAN where the bundle carries it, else Vocos. */
+    /** The bundle's singing decoder (`SBScyllasBandSingingInfo.defaultDecoder`). */
     SBScyllasBandSingingDecoderDefault = 0,
-    /** BigVGAN v2, fine-tuned on the voices: the singing decoder, cleanest on sustained notes, and the slowest. */
+    /** BigVGAN v2, on bundles that carry it ("bigvgan" in `SBScyllasBandSingingInfo.decoders`): cleanest on sustained notes, and the slowest. */
     SBScyllasBandSingingDecoderBigVGAN = 1,
-    /** Vocos, the speech decoder ("turbo"): much faster, with some harmonic artefacts on sustained notes in some voices. */
+    /** Vocos, on bundles that carry it ("vocos"): the speech decoder ("turbo"), much faster, with some harmonic artefacts on sustained notes in some voices. */
     SBScyllasBandSingingDecoderVocos = 2,
 };
 
-/** What a bundle can sing (v4 bundles, graph contract scyllasband_measured_controls_v4); `supported` is NO otherwise. */
+/** A rule the bundle declares, as the runtime applies it: the bundle's default, or turned on or off for every later request. */
+typedef NS_ENUM(NSInteger, SBScyllasBandRuleSetting) {
+    SBScyllasBandRuleSettingBundleDefault = -1,
+    SBScyllasBandRuleSettingOff = 0,
+    SBScyllasBandRuleSettingOn = 1,
+};
+
+/** What a bundle can sing (graph contract scyllasband_measured_controls_v4 and later); `supported` is NO on a spoken-only bundle. */
 @interface SBScyllasBandSingingInfo : NSObject
 @property(nonatomic, readonly, getter=isSupported) BOOL supported;
-/** Score styles the bundle sings: "pop" (also "sung") and "ballad". */
+/** Score styles the bundle sings, e.g. "pop" and "ballad", or "sung" with the other style names as aliases of it. */
 @property(nonatomic, copy, readonly) NSArray<NSString *> *styles;
-/** Decoders with graphs in this bundle: "bigvgan", "vocos". */
+/** The mode each of `styles` sings in. Styles that share a mode are names of one style (e.g. "pop" for "sung"). */
+@property(nonatomic, copy, readonly) NSDictionary<NSString *, NSString *> *styleModes;
+/** Decoders with graphs in this bundle, e.g. "bigvgan" and "vocos", or the one decoder a bundle uses for speech and singing. */
 @property(nonatomic, copy, readonly) NSArray<NSString *> *decoders;
 /** What SBScyllasBandSingingDecoderDefault uses. */
 @property(nonatomic, copy, readonly) NSString *defaultDecoder;
@@ -131,8 +140,22 @@ typedef NS_ENUM(NSInteger, SBScyllasBandSingingDecoder) {
  semitones; -2 to 2 for each in the released model). Holds all three controls.
  */
 @property(nonatomic, copy, readonly) NSDictionary<SBScyllasBandDeliveryControl, SBScyllasBandDeliveryRange *> *deliveryRanges;
-/** "scyllasband_measured_controls_v3" (speech) or "_v4" (speech and singing). */
+/** "scyllasband_measured_controls_v3" (speech), "_v4" or "_v5" ... "_v5_2" (speech and singing). */
 @property(nonatomic, copy, readonly) NSString *graphContract;
+/**
+ The styles `SBScyllasBandRequest.style` may speak in: "spoken" on every bundle, plus styles such as "rap" where the bundle
+ has them. A style trained without intensity and pace takes neither (a pitch shift is fine).
+ */
+@property(nonatomic, copy, readonly) NSArray<NSString *> *speechStyles;
+/** The speech styles trained with neither intensity nor pace (e.g. "rap"): a request in one of them sets neither. */
+@property(nonatomic, copy, readonly) NSArray<NSString *> *speechStylesWithoutControls;
+/** YES when the bundle declares a creak rule (see `-[SBScyllasBand setCreakRule:error:]`); `creakRuleDefault` is then its default. */
+@property(nonatomic, readonly) BOOL hasCreakRule;
+@property(nonatomic, readonly) BOOL creakRuleDefault;
+/** YES when the bundle declares an edge-silence rule (see `-[SBScyllasBand setEdgeSilence:error:]`), for `edgeSilenceStyles`. */
+@property(nonatomic, readonly) BOOL hasEdgeSilence;
+@property(nonatomic, readonly) BOOL edgeSilenceDefault;
+@property(nonatomic, copy, readonly) NSArray<NSString *> *edgeSilenceStyles;
 @property(nonatomic, strong, readonly) SBScyllasBandSingingInfo *singing;
 - (nullable SBScyllasBandVoice *)voiceWithIdentifier:(NSString *)identifier;
 - (instancetype)init NS_UNAVAILABLE;
@@ -152,6 +175,11 @@ typedef NS_ENUM(NSInteger, SBScyllasBandSingingDecoder) {
 /** A plain time stretch on top of the delivery's pace; 1 is none. Must be positive. */
 @property(nonatomic) float speed;
 @property(nonatomic) BOOL normalizeText;
+/**
+ nil or "spoken": plain speech. Any other style must be one of `SBScyllasBandBundleInfo.speechStyles`; a style trained
+ without intensity and pace (e.g. "rap") refuses a delivery that sets either (SBScyllasBandErrorInvalidArgument).
+ */
+@property(nonatomic, copy, nullable) NSString *style;
 - (instancetype)initWithText:(NSString *)text voiceIdentifier:(NSString *)voiceIdentifier NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 @end
@@ -172,8 +200,10 @@ typedef NS_ENUM(NSInteger, SBScyllasBandSingingDecoder) {
 @property(nonatomic) NSInteger steps;
 /** Classifier-free guidance on the melody and mode; nil uses the bundle's setting (1 for v4-20261106); 1 turns it off. */
 @property(nonatomic, copy, nullable) NSNumber *guidance;
-/** Initially SBScyllasBandSingingDecoderDefault (BigVGAN where the bundle carries it). Vocos is the fast ("turbo") option. */
+/** Initially SBScyllasBandSingingDecoderDefault, the bundle's singing decoder. */
 @property(nonatomic) SBScyllasBandSingingDecoder decoder;
+/** A decoder by name, one of `SBScyllasBandSingingInfo.decoders`; when set it replaces `decoder`. */
+@property(nonatomic, copy, nullable) NSString *decoderName;
 /** Semitones added to the whole score, before the octave register, to put a song in the voice's key. */
 @property(nonatomic) NSInteger transpose;
 /** YES (initially): move the song by octaves into the voice's sung range. */
@@ -290,9 +320,23 @@ typedef BOOL (^SBScyllasBandSungPhraseBlock)(SBScyllasBandSungPhrase *phrase);
 /** The request's score as plain tones at the pitch it will be sung (transpose and register applied); instant, no graph. */
 - (nullable SBScyllasBandAudioChunk *)previewForRequest:(SBScyllasBandSingRequest *)request error:(NSError **)error NS_SWIFT_NAME(preview(for:));
 
-/** Loads the graphs a short sung phrase needs with `decoder`, so the first song starts quickly. */
+/** Loads the graphs a short sung phrase needs with `decoder` (Default: the bundle's singing decoder), so the first song starts quickly. */
 - (BOOL)warmUpSingingWithVoice:(nullable NSString *)voiceIdentifier decoder:(SBScyllasBandSingingDecoder)decoder error:(NSError **)error
     NS_SWIFT_NAME(warmUpSinging(voice:decoder:));
+
+/**
+ The bundle's creak rule (`bundleInfo.hasCreakRule`) for the speech requests that start after this call: before a spoken
+ target is rendered, unvoiced stretches inside vowels are shortened, which steadies how much creak a voice has from take
+ to take. A bundle without the rule ignores the setting; singing never uses it.
+ */
+- (BOOL)setCreakRule:(SBScyllasBandRuleSetting)setting error:(NSError **)error NS_SWIFT_NAME(setCreakRule(_:));
+
+/**
+ The bundle's edge-silence rule (`bundleInfo.hasEdgeSilence`) for the speech requests that start after this call: in the
+ styles it names, the audio before a request's first sounding phone and after its last one fades to silence. A bundle
+ without the rule ignores the setting; singing never uses it.
+ */
+- (BOOL)setEdgeSilence:(SBScyllasBandRuleSetting)setting error:(NSError **)error NS_SWIFT_NAME(setEdgeSilence(_:));
 
 /** Stops requests already issued (running or waiting) at their next graph call; later requests are unaffected. */
 - (void)requestCancellation;
