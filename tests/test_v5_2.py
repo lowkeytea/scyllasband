@@ -17,7 +17,7 @@ from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
 from scyllasband.singing import (Note, Word, beat_shift, consonant_class, consonant_fit, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
                                  singing_styles, sung_rules)
-from scyllasband.streaming import StreamOptions, synthesize_plan_stream
+from scyllasband.streaming import JoinBlend, StreamOptions, synthesize_plan_stream
 from test_runtime import _FakeGraphs
 from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle, _v5_engine
 from test_v5 import V5_PHONE_TO_ID as PHONE_IDS
@@ -265,6 +265,35 @@ class SpeechV52Test(unittest.TestCase):
         # The context blocks of the second decode are the last blocks of the first target's own curve.
         np.testing.assert_allclose(second["f0"][0, 1:2 * context - 1], first["f0"][0, 2 * (frames - context) + 1:2 * frames - 1], rtol=1e-6)
 
+    def test_targets_are_joined_through_the_next_decodes_render(self):
+        engine = _engine(**WIDE)
+        events = _stream(engine, "wow wow. bob wow.", creak_rule=False)
+        first, second = _calls(engine, "vocoder")
+        render = lambda call: (np.repeat(call["f0"][0], 256) / 1000 + call["noise"][0] / 100).astype(np.float32)  # noqa: E731 (the fake)
+        hold, fade = 960, 480   # JOIN_HOLD_MS and JOIN_FADE_MS at 24 kHz
+        own = render(first)[:int(first["latent_mask"].sum()) * HOP]   # the first target, decoded without left context
+        start = (int(second["latent_mask"].sum()) - events[1].metadata["latent_frames"]) * HOP   # the second target in its decode
+        again, tail = render(second)[start - hold:start], render(second)[start:int(second["latent_mask"].sum()) * HOP]
+        self.assertEqual([e.metadata["join"] for e in events], [dict(lead_samples=0, held_samples=hold), dict(lead_samples=hold, held_samples=0)])
+        np.testing.assert_allclose(events[0].audio, own[:-hold], rtol=1e-6)
+        # The first target's held samples cross into the second decode's render of them, which then plays on.
+        angle = np.linspace(0.0, np.pi / 2, fade)
+        np.testing.assert_allclose(events[1].audio[:fade], own[-hold:-hold + fade] * np.cos(angle) + again[:fade] * np.sin(angle), rtol=1e-5)
+        np.testing.assert_allclose(events[1].audio[fade:hold], again[fade:], rtol=1e-6)
+        np.testing.assert_allclose(events[1].audio[hold:-fade], tail[:-fade], rtol=1e-6)
+        ramp = 0.5 + 0.5 * np.cos(np.linspace(0.0, np.pi, fade))
+        np.testing.assert_allclose(events[1].audio[-fade:], tail[-fade:] * ramp, rtol=1e-5, atol=1e-7)   # the passage's end fades out
+        self.assertEqual(sum(e.audio.size for e in events), sum(e.metadata["latent_frames"] for e in events) * HOP)
+        self.assertIsNone(JoinBlend.for_engine(_v5_engine()))   # a decoder that takes no pitch is not blended
+
+    def test_a_join_without_the_render_fades_out(self):
+        blend = JoinBlend(4, 2)
+        out, carried = blend.push(np.zeros(0, np.float32), np.arange(1, 7, dtype=np.float32))
+        self.assertEqual((out.tolist(), carried, blend.lead), ([1.0, 2.0], 0, 4))
+        out, carried = blend.push(np.ones(2, np.float32), np.full(3, 9.0, np.float32))   # a render of fewer samples than were held
+        self.assertEqual((out.tolist(), carried, blend.lead), ([3.0, 4.0, 5.0, 0.0], 4, 3))
+        self.assertEqual((blend.finish().tolist(), blend.lead), ([9.0, 9.0, 0.0], 0))
+
     def test_the_creak_rule_is_on_by_default_and_can_be_turned_off(self):
         text = "wow wow wow."
         on, off = _engine(**WIDE), _engine(**WIDE)
@@ -323,7 +352,8 @@ class SpeechV52Test(unittest.TestCase):
         self.assertFalse(any(c["delivery_present"].any() or c[CONTOUR_INPUT].any() for c in flows))
         self.assertEqual((event.metadata["delivery_mode"], event.metadata["flow_delivery_mode"]), (9, 2))
         self.assertNotIn("creak_rule", event.metadata)                      # the rule is for the spoken style
-        self.assertEqual(event.audio.shape, (event.metadata["latent_frames"] * HOP,))
+        join = event.metadata["join"]   # the chunk's audio: the previous target's held samples, then its own but the held ones
+        self.assertEqual(event.audio.shape, (event.metadata["latent_frames"] * HOP + join["lead_samples"] - join["held_samples"],))
         self.assertNotIn("flow_delivery_mode", _stream(engine, "wow wow wow.", seed=1)[0].metadata)
         plan = plan_records(records_from_text("wow wow wow.", voice="scylla", language=None, intensity=1.0),
                             resolve_language=lambda voice, language: "en_us")

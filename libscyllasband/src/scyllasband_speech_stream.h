@@ -35,6 +35,31 @@ Json synthesize_stream(Engine& engine, const SynthesisOptions& options, const st
 // a request that sets one is refused; its pitch shift stays. `resolved` (optional) receives {intensity, pace, pitch} as used.
 DeliveryTensors style_delivery(const Engine& engine, const std::string& style, const PlanChunk& chunk, Json* resolved = nullptr);
 
+// Joins the targets of a passage for a decoder that takes pitch and noise (streaming.py JoinBlend). Such a decoder renders the
+// last ~20 ms of every decode with a burst of noise, while the same samples decoded with frames after them are clean, and the
+// next target's decode renders them anyway, as the end of its left context. So the last `hold` samples of each target are held
+// back, and when the next target is decoded its render of them takes over: the held samples cross into it (equal power) over
+// the first `fade` samples and the render plays for the rest, so the last hold - fade samples of a decode are never played. At
+// the end of a passage, or where the next decode renders less of them than was held (less left context), the held samples fade
+// out over `fade` samples (raised cosine) instead.
+class JoinBlend {
+public:
+    static constexpr double kHoldMs = 40.0, kFadeMs = 20.0;
+    JoinBlend(int64_t hold, int64_t fade) : hold_(hold), fade_(fade) {}
+    // Samples of the previous target the next decode renders before its target (DecodeRequest::lead_samples).
+    int64_t lead() const { return static_cast<int64_t>(held_.size()); }
+    // Replaces `audio` (a target's, decoded with `lead`, its decode's render of the held samples) with the samples to play;
+    // returns how many of them end the previous target.
+    int64_t push(const std::vector<float>& lead, std::vector<float>& audio);
+    // Appends the held samples, faded out, to `audio`: the passage ends.
+    void finish(std::vector<float>& audio);
+
+private:
+    void fade_out(std::vector<float>& out) const;
+    int64_t hold_, fade_;
+    std::vector<float> held_;
+};
+
 // Speaks `plan` target by target (the text fields of `options` are unused).
 Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOptions& options, const std::function<bool(const StreamEvent&)>& emit,
                             const ChunkNoiseFn& chunk_noise = nullptr);

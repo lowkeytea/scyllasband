@@ -1435,6 +1435,7 @@ std::vector<float> Engine::decode(const std::vector<float>& latents, int64_t fra
     const int64_t left_frames = request.left ? request.left_frames : 0;
     auto spec = decoders_.find(decoder);
     if (spec == decoders_.end()) decoder_bucket(decoder, frames);  // throws: unknown decoder
+    if (request.lead_out) request.lead_out->clear();
     if (spec->second.takes_pitch) return decode_pitched(latents, frames, request, spec->second);
     if (spec->second.window_frames > 0) return decode_windowed(latents, frames, request, spec->second);
     const int per_frame = spec->second.samples_per_frame;
@@ -1585,6 +1586,10 @@ std::vector<float> Engine::decode_pitched(const std::vector<float>& latents, int
                                         view(DType::f32, {1, 2 * bucket_frames}, f0.data()),
                                         view(DType::f32, {1, static_cast<int64_t>(F * hop)}, noise.data())});
     const std::size_t start = static_cast<std::size_t>(context) * hop, count = static_cast<std::size_t>(frames) * hop;
+    if (request.lead_out) {
+        const std::size_t before = std::min(static_cast<std::size_t>(std::max<int64_t>(request.lead_samples, 0)), start);
+        for (std::size_t i = start - before; i < start && i < audio.values.size(); ++i) request.lead_out->push_back(std::clamp(audio.values[i], -1.0f, 1.0f));
+    }
     std::vector<float> out(count, 0.0f);
     for (std::size_t i = 0; i < count && start + i < audio.values.size(); ++i) out[i] = std::clamp(audio.values[start + i], -1.0f, 1.0f);
     return out;

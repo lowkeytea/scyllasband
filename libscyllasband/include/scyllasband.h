@@ -92,7 +92,9 @@ typedef struct {
 typedef enum {
     SCYLLASBAND_EVENT_PLAN = 1,           /* metadata_json: the sentence plan */
     SCYLLASBAND_EVENT_CHUNK_STARTED = 2,  /* metadata_json: the target about to be spoken (whole plan sentences or part of one) */
-    SCYLLASBAND_EVENT_AUDIO = 3,          /* samples of one target; they join the previous audio directly */
+    SCYLLASBAND_EVENT_AUDIO = 3,          /* samples of one target; they join the previous audio directly. With a decoder that
+                                             takes pitch and noise an event starts with the previous target's last samples and
+                                             holds back its own (metadata_json "join": {"lead_samples", "held_samples"}) */
     SCYLLASBAND_EVENT_DONE = 4            /* metadata_json: timing summary */
 } ScyllasBandEventType;
 

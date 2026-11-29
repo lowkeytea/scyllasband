@@ -165,6 +165,13 @@ Where a bundle declares `controls.delivery.duration_pace_default` with mode `abs
 graph as an absent pace slot, while the pitch and flow graphs take the delivery unchanged.
 `scyllasband/contract.py` describes each key. Bundles under the earlier contracts are read and rendered as before.
 
+A decoder that takes pitch and noise renders the last ~20 ms of every decode with a burst of noise, while the same
+samples decoded with frames after them are clean. Speech targets are joined around it: the last 40 ms of each target are
+held back, the next target's decode renders them again as the end of its left context, the held samples cross into that
+render over 20 ms (equal power) and the render plays for the rest; the last 20 ms of a passage fade out. An audio event
+then starts with the previous target's held samples and ends before its own, as its metadata states
+(`"join": {"lead_samples", "held_samples"}`); a stream has the same number of samples as before.
+
 ### The creak rule and edge-silence switches (ABI 3.3)
 
 A bundle may declare a creak rule (`controls.creak_rule` in its manifest; `scyllasband_voices_json` then has

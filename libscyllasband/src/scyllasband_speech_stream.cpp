@@ -32,6 +32,7 @@ const std::set<std::string> kSentenceEnd = {"<end_stmt>", "<end_question>", "<en
 const std::set<std::string> kClausePause = {"<pause_comma>", "<pause_semicolon>", "<pause_colon>", "<pause_dash>"};
 constexpr std::size_t kWindowPhones = 200;      // phones measured ahead to choose a target's end; past the trained maximum at any speed
 constexpr std::size_t kFirstWindowPhones = 48;  // the first target looks only this far ahead at first, so little text is phonemized early
+constexpr double kPi = 3.141592653589793;
 constexpr double kFillShare = 0.5;              // a later target prefers a sentence end in the upper half of the trained range
 
 // A sentence end, a paragraph or record end, or the end of the chain: where the first target prefers to stop.
@@ -88,6 +89,7 @@ public:
         if (following != nullptr) following_ = following;
     }
     bool continues() const { return previous_ != nullptr; }
+    bool continued() const { return following_ != nullptr; }
 
     // The last `count` context phones of this chain (already spoken), reaching into the chains before it.
     std::vector<int64_t> context_tail(std::size_t count) const {
@@ -438,6 +440,42 @@ Json synthesize_stream(Engine& engine, const SynthesisOptions& options, const st
     return synthesize_plan_stream(engine, plan_text(engine, options), options, emit, chunk_noise);
 }
 
+int64_t JoinBlend::push(const std::vector<float>& lead, std::vector<float>& audio) {
+    const std::size_t carried = held_.size();
+    std::vector<float> out;
+    out.reserve(carried + audio.size());
+    if (carried > 0 && lead.size() >= carried) {
+        out.assign(lead.end() - static_cast<std::ptrdiff_t>(carried), lead.end());
+        const std::size_t span = std::min(static_cast<std::size_t>(fade_), carried);
+        for (std::size_t i = 0; i < span; ++i) {
+            const double angle = span > 1 ? (kPi / 2.0) * static_cast<double>(i) / static_cast<double>(span - 1) : 0.0;
+            out[i] = static_cast<float>(static_cast<double>(held_[i]) * std::cos(angle) + static_cast<double>(out[i]) * std::sin(angle));
+        }
+    } else if (carried > 0) {
+        out = held_;
+        fade_out(out);
+    }
+    const std::size_t keep = std::min(static_cast<std::size_t>(std::max<int64_t>(hold_, 0)), audio.size());
+    out.insert(out.end(), audio.begin(), audio.end() - static_cast<std::ptrdiff_t>(keep));
+    held_.assign(audio.end() - static_cast<std::ptrdiff_t>(keep), audio.end());
+    audio = std::move(out);
+    return static_cast<int64_t>(carried);
+}
+
+void JoinBlend::finish(std::vector<float>& audio) {
+    fade_out(held_);
+    audio.insert(audio.end(), held_.begin(), held_.end());
+    held_.clear();
+}
+
+void JoinBlend::fade_out(std::vector<float>& out) const {
+    const std::size_t span = std::min(static_cast<std::size_t>(std::max<int64_t>(fade_, 0)), out.size());
+    for (std::size_t i = 0; i < span; ++i) {
+        const double angle = span > 1 ? kPi * static_cast<double>(i) / static_cast<double>(span - 1) : 0.0;
+        out[out.size() - span + i] *= static_cast<float>(0.5 + 0.5 * std::cos(angle));
+    }
+}
+
 Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOptions& options, const std::function<bool(const StreamEvent&)>& emit,
                             const ChunkNoiseFn& chunk_noise) {
     const StreamSettings settings = stream_settings(engine, options);
@@ -458,6 +496,12 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
 
     const std::size_t D = static_cast<std::size_t>(engine.latent_dim());
     const int64_t keep = std::max(engine.prefix_frames(), engine.decode_context());
+    // A speech decoder that takes pitch: the targets of a passage are joined through JoinBlend.
+    std::optional<JoinBlend> blend;
+    if (engine.decoders().at(engine.default_decoder()).takes_pitch) {
+        const double rate = static_cast<double>(engine.sample_rate());
+        blend.emplace(std::llround(rate * JoinBlend::kHoldMs / 1000.0), std::llround(rate * JoinBlend::kFadeMs / 1000.0));
+    }
     int spoken = 0;
     std::string previous_chain;   // the chain of the previous spoken target
     std::optional<double> first_audio_ms;
@@ -560,6 +604,11 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             decode.noise_seed = draw_seed;   // the decoder's noise, where it takes one: a draw of its own from the target's seed
             decode.seed = seed;
             decode.chunk_index = chunk.index;
+            std::vector<float> lead;
+            if (blend && tail_frames > 0) {
+                decode.lead_samples = blend->lead();
+                decode.lead_out = &lead;
+            }
             std::vector<float> audio = engine.decode(result.latents, result.frames, decode);
             // The edge-silence rule: the request's opening silence is faded on its first target, its closing silence on its last.
             Json edged;
@@ -575,6 +624,14 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             if (!previous_chain.empty() && previous_chain != chunk.chain_id && options.pause_ms > 0.0) {
                 const std::size_t pause = static_cast<std::size_t>(static_cast<double>(engine.sample_rate()) * options.pause_ms / 1000.0);
                 audio.insert(audio.begin(), pause, 0.0f);
+            }
+            Json joined_at;
+            if (blend) {   // the end of the previous target first, then this one's audio without its own end
+                const int64_t carried = blend->push(lead, audio);
+                if (stream.at_end(target.end) && !stream.continued()) blend->finish(audio);   // the passage ends: nothing is decoded after it
+                joined_at = Json{Json::Object{}};
+                joined_at.set("lead_samples", Json(carried));
+                joined_at.set("held_samples", Json(blend->lead()));
             }
             previous_chain = chunk.chain_id;
             const int64_t joined_frames = tail_frames + result.frames, kept = std::min(joined_frames, keep);
@@ -600,6 +657,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             for (const auto& [key, value] : result.metadata.items()) metadata.set(key, value);
             metadata.set("seed", seed ? Json(static_cast<int64_t>(*seed)) : Json());
             if (!edged.is_null()) metadata.set("edge_silence", edged);
+            if (!joined_at.is_null()) metadata.set("join", joined_at);
             metadata.set("delivery", resolved);
             metadata.set("first_audio_ms", Json(round1(*first_audio_ms)));
             chunk_metadata.push(metadata);

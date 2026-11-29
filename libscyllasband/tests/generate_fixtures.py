@@ -910,13 +910,25 @@ def v5_2_cases(rng: random.Random) -> dict:
         fitted = singing.consonant_fit(phones, durations, starts, fit_classes, fit_targets, strip=fit_strip, vowels=frozenset(fit_vowels))
         fits.append(dict(phones=phones, durations=durations, word_starts=starts, fitted=fitted,
                          shifted=singing.beat_shift(phones, fitted, 3, strip=fit_strip, vowels=frozenset(fit_vowels))))
+    # streaming.JoinBlend over random targets: what each one plays and carries over, then the passage's end.
+    from scyllasband.streaming import JoinBlend
+    joins = []
+    for _ in range(40):
+        hold, fade = rng.choice([(8, 4), (6, 6), (5, 1), (9, 2), (4, 0)])
+        blend, steps = JoinBlend(hold, fade), []
+        for _ in range(rng.randint(1, 5)):
+            audio = rng_array(rng, rng.randint(0, 3 * hold), -1.0, 1.0).astype(np.float32)
+            lead = rng_array(rng, rng.choice([blend.lead, blend.lead, blend.lead + 3, max(0, blend.lead - 1), 0]), -1.0, 1.0).astype(np.float32)
+            out, carried = blend.push(lead, audio)
+            steps.append(dict(lead=numbers(lead), audio=numbers(audio), out=numbers(out), carried=carried, held=blend.lead))
+        joins.append(dict(hold=hold, fade=fade, steps=steps, finish=numbers(blend.finish())))
     rap_row, _ = engine.speech_style("rap")
     stream_records = records_from_text("wow wow wow. bob wow.", voice="scylla", language=None)
     plan = plan_records(stream_records, resolve_language=lambda voice, language: "en_us", nonverbal_spellings=True)
     stream_frames = [event.metadata["latent_frames"] for event in synthesize_plan_stream(engine, plan, StreamOptions(steps=1, seed=3))
                      if event.type == "audio_chunk"]
     return dict(blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
-                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, strip=fit_strip, vowels=fit_vowels, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
+                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, joins=joins, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, strip=fit_strip, vowels=fit_vowels, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
                 stream=dict(records=stream_records, frames=stream_frames))
 
 

@@ -1038,6 +1038,15 @@ class Engine:
         (``SentenceResult.pitch``), and ``left_pitch``, the same for the frames of ``left``; ``sung`` says the values follow
         the sung rule (0 = unvoiced) rather than the speech one. Its noise is drawn from ``rng`` (a fresh generator when
         None), so a seeded generator reproduces the waveform."""
+        return self.decode_with_lead(latents, voice=voice, language=language, left=left, decoder=decoder, pitch=pitch,
+                                     left_pitch=left_pitch, sung=sung, rng=rng)[1]
+
+    def decode_with_lead(self, latents: np.ndarray, *, voice: str, language: str, left: np.ndarray | None = None,
+                         decoder: str | None = None, pitch: np.ndarray | None = None, left_pitch: np.ndarray | None = None,
+                         sung: bool = False, rng: np.random.Generator | None = None, lead: int = 0) -> tuple[np.ndarray, np.ndarray]:
+        """(lead audio, audio): decode(), and the decoder's render of up to ``lead`` samples just before the target, the end
+        of the left context as decoded in the same call (streaming.JoinBlend). Fewer samples where less left context is
+        decoded; none for a decoder that takes no pitch."""
         decoder = self.default_decoder if decoder is None else decoder
         latents = np.asarray(latents, np.float32).reshape(self.latent_dim, -1)
         context = np.zeros((self.latent_dim, 0), np.float32) if left is None else np.asarray(left, np.float32).reshape(self.latent_dim, -1)
@@ -1050,8 +1059,9 @@ class Engine:
                 raise ValueError(f"The {decoder} decoder needs the pitch of its left context frames (left_pitch)")
             pitch = np.asarray(pitch, np.float32).reshape(-1)
             context_pitch = np.zeros(0, np.float32) if not context.shape[-1] else np.asarray(left_pitch, np.float32).reshape(-1)
+        none = np.zeros(0, np.float32)
         if decoder in self.decoder_windows:
-            return self._decode_windowed(latents, context, decoder=decoder, voice=voice, language=language)
+            return none, self._decode_windowed(latents, context, decoder=decoder, voice=voice, language=language)
         graphs = self.decoder_graphs.get(decoder) or {}
         limit = max(graphs) if graphs else self.max_frames
         if latents.shape[-1] > limit:   # (BigVGAN may stop below the flow's largest bucket)
@@ -1063,7 +1073,7 @@ class Engine:
         joined = np.concatenate([context, latents], -1)
         if pitched:
             return self._decode_pitched(joined, np.concatenate([context_pitch[context_pitch.size - context.shape[-1]:], pitch]),
-                                        context.shape[-1], decoder=decoder, sung=sung, rng=rng)
+                                        context.shape[-1], decoder=decoder, sung=sung, rng=rng, lead=lead)
         # Vocos returns frames * 512 - 256 samples, so keep one spare frame to emit the sentence's last frame in full; a
         # sentence that fills the largest bucket has its last 256 samples padded with silence instead. BigVGAN returns
         # frames * 512 samples and needs no spare frame.
@@ -1077,14 +1087,15 @@ class Engine:
         audio = np.asarray(audio, np.float32).reshape(-1)
         start, length = context.shape[-1] * per_frame, latents.shape[-1] * per_frame
         audio = audio[start:start + length]
-        return np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
+        return none, np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
 
     def _decode_pitched(self, joined: np.ndarray, joined_pitch: np.ndarray, context: int, *, decoder: str, sung: bool,
-                        rng: np.random.Generator | None) -> np.ndarray:
+                        rng: np.random.Generator | None, lead: int = 0) -> tuple[np.ndarray, np.ndarray]:
         """decode() through a decoder that takes pitch and noise: ``joined`` [latent_dim, n] (``context`` frames of left
         context, then the target) with its pitch per latent frame. The block pitch is read off the joined curve, so the
         target's first block continues from the context's last frame; past the n valid frames the last block's pitch is
-        held and the noise is zero (both ignored by the graph)."""
+        held and the noise is zero (both ignored by the graph). Returns (the last ``lead`` samples of the context's render, or
+        fewer, the target's audio)."""
         per_frame, _ = self.decoder_rule(decoder)
         count = joined.shape[-1]
         frames, graph = self.decoder_bucket(decoder, count)
@@ -1099,8 +1110,9 @@ class Engine:
         audio = np.asarray(self._run(graph, latents=padded, latent_mask=_pad([True] * count, frames, False), f0=f0, noise=noise),
                            np.float32).reshape(-1)
         start, length = context * per_frame, (count - context) * per_frame
+        before = np.clip(audio[start - min(max(int(lead), 0), start):start], -1.0, 1.0)
         audio = audio[start:start + length]
-        return np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
+        return before, np.clip(np.pad(audio, (0, length - audio.size)), -1.0, 1.0)
 
     def _decode_windowed(self, latents: np.ndarray, context: np.ndarray, *, decoder: str, voice: str, language: str) -> np.ndarray:
         """decode() through the window's one bucket graph (libscyllasband's Engine::decode_windowed): the sequence (up to

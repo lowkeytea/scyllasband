@@ -204,6 +204,11 @@ struct DecodeRequest {
     // noise is named, for the test noise source.
     std::optional<uint64_t> noise_seed, seed;
     int chunk_index = 0;
+    // Where `lead_out` is set, it receives the decoder's render of up to `lead_samples` samples just before the target: the end
+    // of the left context as decoded in the same call (JoinBlend). Fewer samples where less left context is decoded; none for
+    // a decoder that takes no pitch.
+    int64_t lead_samples = 0;
+    std::vector<float>* lead_out = nullptr;
 };
 
 // Test source of a decoder's noise: (chunk index, seed, has seed, samples, out).

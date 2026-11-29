@@ -1612,6 +1612,21 @@ void v5_2_suite(const Json& fixture) {
                    close_to(faded, floats(c.get("expected")), 1e-6),
                "edge silence on " + label(c.get("phones")));
     }
+    // JoinBlend against streaming.py's: what each target plays and carries over, then the passage's end.
+    for (const Json& c : fixture.get("joins").elements()) {
+        JoinBlend blend(c.get("hold").integer(), c.get("fade").integer());
+        bool same = true;
+        for (const Json& step : c.get("steps").elements()) {
+            std::vector<float> audio = floats(step.get("audio"));
+            const int64_t carried = blend.push(floats(step.get("lead")), audio);
+            same = same && carried == step.get("carried").integer() && blend.lead() == step.get("held").integer() &&
+                   close_to(audio, floats(step.get("out")), 1e-6);
+        }
+        std::vector<float> ending;
+        blend.finish(ending);
+        expect(same && close_to(ending, floats(c.get("finish")), 1e-6) && blend.lead() == 0,
+               "join blend (hold " + std::to_string(c.get("hold").integer()) + ", fade " + std::to_string(c.get("fade").integer()) + ")");
+    }
     {
         std::vector<Json> faded, plain, spoken_targets;
         const std::vector<float> rap_faded = speak("edges", std::nullopt, 3, nullptr, &faded, "rap");
