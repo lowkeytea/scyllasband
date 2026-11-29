@@ -36,6 +36,7 @@ class SynthesisRequest:
     normalize_text: bool = True
     style: str = "spoken"             # a speech style of the bundle (v5: spoken, or rap, which takes no intensity or pace)
     creak_rule: bool | None = None    # the bundle's creak rule (controls.creak_rule) on or off; None = the bundle's default
+    edge_silence: bool | None = None  # the bundle's edge-silence rule (controls.edge_silence) on or off; None = its default
 
 
 @dataclass(frozen=True)
@@ -153,10 +154,12 @@ class ScyllasBandRuntime:
     # --- synthesis ----------------------------------------------------------------------------------------------------
     def stream_options(self, *, steps: int | None = None, sampler: str | None = None, speed: float = 1.0, seed: int | None = None,
                        temperature: float = 1.0, pause_ms: float = 0.0, style: str | None = None,
-                       creak_rule: bool | None = None) -> StreamOptions:
+                       creak_rule: bool | None = None, edge_silence: bool | None = None) -> StreamOptions:
         """``creak_rule``: whether a bundle's creak rule (``controls.creak_rule``, which shortens the unvoiced stretches the
         pitch predictor puts inside vowels) is applied to spoken targets; None keeps the bundle's default, and a bundle
-        without the rule ignores it."""
+        without the rule ignores it. ``edge_silence``: the same switch for a bundle's edge-silence rule
+        (``controls.edge_silence``), which, for the styles it names, fades the audio before the request's first sounding
+        phone and after its last one to silence; a stream applies it to its first and its last target."""
         sampler = (sampler or self.default_sampler).lower()
         if sampler not in SUPPORTED_SAMPLERS:
             raise ValueError(f"Unsupported sampler {sampler!r}; choose one of {', '.join(SUPPORTED_SAMPLERS)}")
@@ -166,7 +169,8 @@ class ScyllasBandRuntime:
         self.engine.speech_style(style)   # an unknown or sung style is refused before anything is spoken
         return StreamOptions(steps=int(steps or self.default_steps), sampler=sampler, speed=float(speed), seed=seed,
                              temperature=float(temperature), pause_ms=float(pause_ms), style=style,
-                             creak_rule=None if creak_rule is None else bool(creak_rule))
+                             creak_rule=None if creak_rule is None else bool(creak_rule),
+                             edge_silence=None if edge_silence is None else bool(edge_silence))
 
     def _styled(self, plan: SynthesisPlan, options: StreamOptions) -> SynthesisPlan:
         """``plan`` once every chain's delivery is checked against the style (rap takes no intensity or pace)."""
@@ -180,7 +184,8 @@ class ScyllasBandRuntime:
         if not plan.chunks:
             raise ValueError("Nothing to speak: the text has no words")
         options = self.stream_options(steps=request.steps, sampler=request.sampler, speed=request.speed, seed=request.seed,
-                                      temperature=request.temperature, style=request.style, creak_rule=request.creak_rule)
+                                      temperature=request.temperature, style=request.style, creak_rule=request.creak_rule,
+                                      edge_silence=request.edge_silence)
         audio, sample_rate, metadata = render_plan(self.engine, self._styled(plan, options), options, progress=progress)
         metadata.update(backend=self.backend, bundle_dir=str(self.bundle_dir), voice_id=request.voice_id,
                         language=plan.chunks[0].language,
@@ -242,7 +247,8 @@ class ScyllasBandRuntime:
                     buckets=[b[0] for b in self.engine.buckets], sessions=sorted(self.engine._sessions),
                     graph_contract=self.engine.graph_contract, singing=self.supports_singing, speech_styles=self.speech_styles(),
                     decoders=sorted(name for name, graphs in self.engine.decoder_graphs.items() if graphs),
-                    **({} if self.engine.creak_rule is None else dict(creak_rule=self.engine.creak_default)))
+                    **({} if self.engine.creak_rule is None else dict(creak_rule=self.engine.creak_default)),
+                    **({} if self.engine.edge_silence is None else dict(edge_silence=self.engine.edge_default)))
 
 
 def _compute_units(bundle_dir: Path, backend: str, requested: str | Mapping[str, str] | None) -> str | Mapping[str, str]:

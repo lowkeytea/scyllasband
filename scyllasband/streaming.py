@@ -27,7 +27,7 @@ from typing import Any, Iterator, TextIO
 
 import numpy as np
 
-from .engine import Engine, Sentence
+from .engine import Engine, Sentence, edge_silence
 from .events import SILENCE, mark_sounded_pauses
 from .planner import PlanChunk, SynthesisPlan
 
@@ -63,6 +63,7 @@ class StreamOptions:
     pause_ms: float = 0.0          # extra silence where the voice, language or delivery changes (and no carry-over there)
     style: str = "spoken"          # a speech style of the bundle (Engine.speech_styles; v5: spoken, rap)
     creak_rule: bool | None = None   # the bundle's creak rule (controls.creak_rule) on or off; None: the bundle's default
+    edge_silence: bool | None = None   # the bundle's edge-silence rule (controls.edge_silence) on or off; None: its default
 
 
 SENTENCE_END = frozenset({"<end_stmt>", "<end_question>", "<end_exclaim>", "<ellipsis>"})
@@ -92,6 +93,9 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
     contour_tail: np.ndarray | None = None   # v5: the pitch contour rendered so far in this passage, for the predictor's prefix
     pitch_tail: np.ndarray | None = None     # the pitch of the frames in ``tail``, for a decoder that takes pitch
     mode = engine.speech_style(options.style)[0]   # the style's row, for the duration, pitch and flow graphs
+    # The edge-silence rule: the request's opening silence is faded on its first target, its closing silence on its last.
+    edges = (engine.edge_silence is not None and str(options.style or "spoken") in engine.edge_styles
+             and (engine.edge_default if options.edge_silence is None else options.edge_silence))
     for chain, stream in zip(chains, streams):
         values, present, row, resolved = style_delivery(engine, options.style, chain[0])
         delivery = (values, present, resolved.get("pitch", 0.0))
@@ -117,6 +121,12 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
                 contour_tail = joined_contour[:, -engine.pitch_prefix_frames:]
             audio = engine.decode(result.latents, voice=chunk.voice, language=chunk.language, left=tail, pitch=result.pitch,
                                   left_pitch=pitch_tail, rng=rng)
+            edged = None
+            if edges and (spoken == 0 or (stream is streams[-1] and stream.at_end(end))):
+                audio, lead, closing = edge_silence(audio, result.metadata["phones"], result.durations, lead=spoken == 0,
+                                                    tail=stream is streams[-1] and stream.at_end(end), ramp=engine.edge_ramp,
+                                                    hop=engine.decoder_rule(engine.default_decoder)[0])
+                edged = dict(lead_samples=lead, tail_samples=closing)
             if previous_chain is not None and previous_chain != chunk.chain_id and options.pause_ms > 0:
                 audio = np.concatenate([np.zeros(int(sample_rate * options.pause_ms / 1000), np.float32), audio])
             joined = result.latents if tail is None else np.concatenate([tail, result.latents], -1)
@@ -129,7 +139,8 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
             if first_audio_ms is None:
                 first_audio_ms = (time.perf_counter() - started) * 1000
             yield StreamingEvent(type="audio_chunk", chunk=chunk, audio=audio, sample_rate=sample_rate,
-                                 metadata=dict(result.metadata, seed=seed, first_audio_ms=round(first_audio_ms, 1), delivery=resolved))
+                                 metadata=dict(result.metadata, seed=seed, first_audio_ms=round(first_audio_ms, 1), delivery=resolved,
+                                               **({} if edged is None else dict(edge_silence=edged))))
             if stream.at_end(end):
                 break
             start = end

@@ -12,13 +12,14 @@ import numpy as np
 from scyllasband.cli import build_parser
 from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
                                   VOCODER_INPUTS_V5_2, validate_bundle_layout, vector_inputs)
-from scyllasband.engine import Engine, Sentence, creak_trim, speech_block_f0, sung_block_f0
+from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
-from scyllasband.singing import plan_song, sing, singing_styles
+from scyllasband.singing import Note, Word, note_syllables, plan_song, score_durations, sing, singing_styles
 from scyllasband.streaming import StreamOptions, synthesize_plan_stream
 from test_runtime import _FakeGraphs
-from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle
+from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle, _v5_engine
+from test_v5 import V5_PHONE_TO_ID as PHONE_IDS
 
 HOP = 512
 # Rap is row 9 on the duration and pitch graphs and row 2 on the flow graph; the sung row belongs to the flow alone.
@@ -316,6 +317,35 @@ class SpeechV52Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "without intensity and pace"):
             runtime._styled(plan, runtime.stream_options(style="rap"))
 
+    def test_edge_silence_fades_the_ends_of_a_rap_request(self):
+        audio = np.ones(10 * HOP, np.float32)
+        phones, durations = ["<sil>", "ˈ", "a", "b", "<end_stmt>", "<sil>"], [3, 0, 2, 2, 0, 3]
+        out, lead, tail = edge_silence(audio, phones, durations, lead=True, tail=True, ramp=480)
+        self.assertEqual((lead, tail), (3 * HOP, 3 * HOP))
+        self.assertFalse(out[:3 * HOP - 480].any() or out[7 * HOP + 480:].any())
+        np.testing.assert_allclose(out[3 * HOP - 480:3 * HOP], np.linspace(0.0, 1.0, 480, dtype=np.float32))
+        np.testing.assert_allclose(out[7 * HOP:7 * HOP + 480], np.linspace(1.0, 0.0, 480, dtype=np.float32))
+        self.assertTrue((out[3 * HOP:7 * HOP] == 1.0).all() and (audio == 1.0).all())
+        self.assertEqual(edge_silence(audio, phones, durations, lead=False, tail=True, ramp=480)[1:], (0, 3 * HOP))
+        self.assertIs(edge_silence(audio, phones, durations, lead=True, tail=True, ramp=4 * HOP)[0], audio)   # no longer than the ramp
+        rule = dict(default=True, styles=["rap"], ramp_samples=100)
+        texts = "wow wow. bob wow."
+        engine = _engine(edge_silence=rule, **WIDE)
+        rap = _stream(engine, texts, seed=1, style="rap")
+        self.assertEqual(len(rap), 2)
+        self.assertEqual([e.metadata.get("edge_silence") for e in rap], [dict(lead_samples=HOP, tail_samples=0), dict(lead_samples=0, tail_samples=HOP)])
+        self.assertFalse(rap[0].audio[:HOP - 100].any() or rap[1].audio[-(HOP - 100):].any())
+        self.assertTrue(rap[0].audio[-HOP:].all() and rap[1].audio[:HOP].all())     # never between targets
+        plain = _stream(_engine(edge_silence=rule, **WIDE), texts, seed=1, style="rap", edge_silence=False)
+        self.assertTrue(plain[0].audio[:HOP - 100].all() and "edge_silence" not in plain[0].metadata)
+        np.testing.assert_array_equal(plain[0].audio[HOP:], rap[0].audio[HOP:])
+        self.assertNotIn("edge_silence", _stream(_engine(edge_silence=rule, **WIDE), texts, seed=1)[0].metadata)   # spoken: untouched
+        self.assertNotIn("edge_silence", _stream(_engine(**WIDE), texts, seed=1, style="rap", edge_silence=True)[0].metadata)
+        off = _engine(edge_silence=dict(rule, default=False), **WIDE)
+        self.assertNotIn("edge_silence", _stream(off, texts, seed=1, style="rap")[0].metadata)
+        self.assertIn("edge_silence", _stream(off, texts, seed=1, style="rap", edge_silence=True)[0].metadata)
+        self.assertIs(build_parser().parse_args(["speak", "hi", "--no-edge-silence"]).edge_silence, False)
+
     def test_a_flow_table_must_cover_the_speech_styles(self):
         def no_rap_row(manifest):
             del manifest["controls"]["delivery_modes"]["flow_ids"]["rap"]
@@ -337,6 +367,28 @@ class SingingV52Test(unittest.TestCase):
         for style in ("sung", "pop", "rock"):
             self.assertEqual(plan_song(dict(SCORE, style=style), engine, "scylla", "en_us", pad=PAD).mode_id, 1)
 
+    def test_a_word_on_several_notes_is_timed_one_syllable_per_note(self):
+        frame = HOP / 24000
+        phones, starts = ["<sil>", "b", "a", "l", "o", "w", "<sil>"], []
+        words = [Word("ballow", 2 * frame, 22 * frame, 2)]
+        notes = [Note("ba", 60, 2 * frame, 6 * frame), Note("llow", 62, 6 * frame, 22 * frame)]
+        whole = score_durations(phones, starts, words, 26, 0.5)
+        timed = score_durations(phones, starts, words, 26, 0.5, notes=notes)
+        # "ba" takes the first note's 4 frames; "low" (with the closing w) the second note's 16.
+        self.assertEqual((sum(timed), timed[0], sum(timed[1:3]), sum(timed[3:6]), timed[6]), (26, 2, 4, 16, 4))
+        self.assertEqual(timed[1:6], [2, 2, 4, 8, 4])
+        self.assertNotEqual(timed, whole)
+        self.assertEqual(sum(whole), 26)
+        # Three notes for two vowel groups of one phone each: the syllables do not match, the whole-word rule stays.
+        three = [notes[0], Note("llow", 62, 6 * frame, 20 * frame), Note("x", 64, 20 * frame, 22 * frame)]
+        self.assertEqual(score_durations(phones, starts, words, 26, 0.5, notes=three), whole)
+        self.assertEqual(note_syllables([1, 2, 3, 4], [2, 3, 4], 2), [([1], [2, 3]), ([], [4])])   # a run of three is cut after two
+        self.assertIsNone(note_syllables([1, 2, 3], [2, 3], 2))                                       # a run of two is not
+        # Only bundles of this contract time by syllable.
+        score = dict(SCORE, notes=[["hello~1", "C4", 2], ["hello~2", "D4", 2], *SCORE["notes"][1:]])
+        self.assertNotEqual(plan_song(score, _engine(), "scylla", "en_us", pad=PAD).phrases[0].durations,
+                            plan_song(score, _v5_engine(), "scylla", "en_us", pad=PAD).phrases[0].durations)
+
     def test_a_phrase_is_one_flow_call_per_evaluation_from_the_score_alone(self):
         engine = _engine()
         result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD)
@@ -354,6 +406,42 @@ class SingingV52Test(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "without guidance"):
             sing(engine, SCORE, "scylla", "en_us", guidance=3.0, pad=PAD)
         self.assertEqual(sing(engine, SCORE, "scylla", "en_us", seed=0, guidance=1.0, pad=PAD).metadata["guidance"], 1.0)
+
+    def test_a_pitch_graph_gives_the_contour_of_a_phrase_sung_from_the_score(self):
+        def with_graph(manifest):
+            inputs = ["noise", "time", "expanded_phone_ids", "voice_id", "latent_mask", "expanded_melody", "expanded_phone_position"]
+            for bucket in manifest["controls"]["target_buckets"]["buckets"]:
+                name = "sung_pitch_estimator" + ("_8" if bucket["latent_frames"] == 8 else "")
+                bucket["sung_pitch_estimator"] = name
+                manifest["components"][name] = dict(artifacts=dict(onnx=dict(path=f"onnx/{name}.onnx", format="onnx")), inputs=inputs,
+                                                    outputs=["velocity"], required=False)
+            manifest["controls"]["delivery_modes"]["singing"]["pitch_model"] = dict(bucket_key="sung_pitch_estimator",
+                                                                                    sampler=dict(default="heun", steps=3))
+        engine = _engine(mutate=with_graph)
+        plan = plan_song(SCORE, engine, "scylla", "en_us", pad=PAD, register=False)
+        result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False)
+        self.assertEqual([p["contour_source"] for p in result.metadata["phrases"]], ["pitch_graph", "pitch_graph"])
+        calls = _calls(engine, "sung_pitch_estimator")
+        self.assertEqual(len(calls), 2 * 6)                                # two phrases, Heun with the model's three steps
+        item, first = plan.phrases[0], calls[0]
+        frames = item.frames
+        np.testing.assert_array_equal(first["expanded_melody"][0, :frames], item.melody)
+        self.assertEqual(first["expanded_phone_ids"][0, :frames].tolist(), np.repeat([PHONE_IDS[p] for p in item.sentence.phones], item.durations).tolist())
+        want = np.concatenate([np.arange(k) / k for k in item.durations if k])
+        np.testing.assert_allclose(first["expanded_phone_position"][0, :frames], want, rtol=1e-6)
+        self.assertEqual((first["noise"].shape[1], first["voice_id"].tolist()), (2, [0]))
+        # The flow and the decoder get the same contour: the written note where voiced, offset by the sample, else 0.
+        flow = _calls(engine, "vector_estimator")[0]
+        contour = flow[CONTOUR_INPUT][0, :frames]
+        voiced = contour[:, 2] > 0.5
+        self.assertTrue(voiced.any() and not voiced[item.melody[:, 2] < 0.5].any() and (contour[~voiced] == 0).all())
+        self.assertTrue((np.abs(contour[voiced, 0] - item.melody[voiced, 0]) < 0.2).all() and (contour[voiced, 0] != item.melody[voiced, 0]).any())
+        np.testing.assert_array_equal(contour[:, 1], contour[:, 2])
+        np.testing.assert_allclose(_calls(engine, "vocoder")[0]["f0"][0, :2 * frames], sung_block_f0(engine.sung_pitch(contour)), rtol=1e-6)
+        # A contour the caller gives is used as it is.
+        engine._fake.calls.clear()
+        sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False, contours=[plan.phrases[0].melody, plan.phrases[1].melody])
+        self.assertFalse(_calls(engine, "sung_pitch_estimator"))
 
     def test_the_decoder_pitch_is_the_score_melody_bridged_over_rests(self):
         engine = _engine()

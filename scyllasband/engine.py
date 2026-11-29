@@ -110,6 +110,33 @@ def sung_block_f0(latent_hz: np.ndarray) -> np.ndarray:
     return out
 
 
+def edge_silence(audio: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, lead: bool, tail: bool, ramp: int,
+                 hop: int = LATENT_HOP) -> tuple[np.ndarray, int, int]:
+    """The edge-silence rule (``controls.edge_silence``) on the audio of one target with its phones and their frames. The
+    phones that open the target before its first sounding phone (``<tokens>`` and phones of no frames) are its lead, those
+    after its last sounding phone its tail. ``lead``: when the lead is longer than ``ramp`` samples, it is silenced up to
+    ``ramp`` samples before the first sounding phone and rises linearly over them. ``tail``: the same at the end, falling
+    over the first ``ramp`` samples after the last sounding phone. Returns (the audio, lead samples, tail samples), the
+    counts 0 where nothing was done."""
+    quiet = [str(phone).startswith("<") or int(frames) == 0 for phone, frames in zip(phones, durations)]
+    first = next((i for i, q in enumerate(quiet) if not q), len(quiet))
+    last = next((i for i in range(len(quiet), first, -1) if not quiet[i - 1]), first)
+    count = audio.size
+    lead_samples = min(int(sum(durations[:first])) * hop, count) if lead else 0
+    tail_samples = min(int(sum(durations[last:])) * hop, count) if tail else 0
+    lead_samples, tail_samples = (lead_samples if lead_samples > ramp else 0), (tail_samples if tail_samples > ramp else 0)
+    if not lead_samples and not tail_samples:
+        return audio, 0, 0
+    audio = np.array(audio, np.float32, copy=True)
+    if lead_samples:
+        audio[:lead_samples - ramp] = 0.0
+        audio[lead_samples - ramp:lead_samples] *= np.linspace(0.0, 1.0, ramp, dtype=np.float32)
+    if tail_samples:
+        audio[count - tail_samples + ramp:] = 0.0
+        audio[count - tail_samples:count - tail_samples + ramp] *= np.linspace(1.0, 0.0, ramp, dtype=np.float32)
+    return audio, lead_samples, tail_samples
+
+
 def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, target: float, min_median_st: float,
                sonorant_chars: str, scale: float, center: float, voiced_threshold: float = 0.5) -> tuple[np.ndarray, dict[str, Any]]:
     """The creak rule (``controls.creak_rule``) on one sampled pitch contour [2, T] (pitch line, voicing channel), before
@@ -387,6 +414,20 @@ class Engine:
                                  + (f", with no row for {', '.join(unknown)}" if unknown else ""))
             pitched = modes.get("pitch_styles_trained")   # the pitch graph's own list, where the bundle gives one
             self.speech_styles = tuple(style for style in trained if pitched is None or style in pitched)
+        # v5_2: an optional pitch graph for singing from the score (controls.delivery_modes.singing.pitch_model): it samples
+        # the pitch contour of a sung target that brings none. {latent_frames: component}, where this backend has the graphs.
+        self.sung_pitch_model: dict[str, Any] = dict(self.singing.get("pitch_model") or {}) if self.v5_2 else {}
+        key = str(self.sung_pitch_model.get("bucket_key") or "sung_pitch_estimator")
+        components = self.manifest.get("components") or {}
+        self.sung_pitch_graphs = {int(b["latent_frames"]): str(b[key]) for b in controls["target_buckets"]["buckets"]
+                                  if self.sung_pitch_model and b.get(key) and backend in (components.get(str(b[key]), {}).get("artifacts") or {})}
+        # The edge-silence rule (controls.edge_silence): for its styles, the audio before a request's first sounding phone and
+        # after its last one is faded to silence (streaming.py applies it to the request's first and last targets).
+        edges = controls.get("edge_silence")
+        self.edge_silence: dict[str, Any] | None = dict(edges) if isinstance(edges, Mapping) else None
+        self.edge_default = bool(self.edge_silence and self.edge_silence.get("default"))
+        self.edge_styles = frozenset(str(style) for style in (self.edge_silence or {}).get("styles", ()))
+        self.edge_ramp = int((self.edge_silence or {}).get("ramp_samples", 480))
         # v5_2: a speech style may be one row on the duration and pitch graphs (ids) and another on the flow graph
         # (controls.delivery_modes.flow_ids {style: row}, which also holds the rows only the flow has): {duration and pitch
         # row: flow row} of the speech styles.
@@ -694,6 +735,44 @@ class Engine:
         hz = float(rule.get("reference_hz", 440.0)) * 2.0 ** ((c[:, 0] * scale + center - A4_MIDI) / 12.0)
         return np.where(c[:, 2] > 0.5, hz, 0.0).astype(np.float32)
 
+    def score_pitch(self, melody: np.ndarray) -> np.ndarray:
+        """Hz per latent frame [T] for a target sung from the score alone (no contour): the score's own melody [T, 3], each
+        note's pitch on the frames where it sounds and 0 elsewhere. The one place that decides the decoder's pitch when the
+        flow is given no contour and the bundle has no pitch graph for singing."""
+        return self.sung_pitch(melody)
+
+    def score_contour(self, melody: np.ndarray, phone_ids: Sequence[int], durations: Sequence[int], *, voice_row: int, frames: int,
+                      noise: np.ndarray) -> np.ndarray | None:
+        """The pitch contour [T, 3] of a target sung from the score, sampled by the bundle's pitch graph for singing
+        (``controls.delivery_modes.singing.pitch_model``), or None when the bundle has no such graph for this bucket.
+        ``noise`` [2, T]: a pitch offset from the written note (semitones) and a voicing channel are integrated from it
+        with the model's sampler; the contour is (the written note carried through rests plus the offset, where voiced and
+        a note sounds, else 0; voiced; voiced)."""
+        graph = self.sung_pitch_graphs.get(int(frames))
+        if graph is None:
+            return None
+        melody = np.asarray(melody, np.float32)
+        length = melody.shape[0]
+        sampler = self.sung_pitch_model.get("sampler") or {}
+        position = np.concatenate([np.arange(k, dtype=np.float32) / np.float32(k) for k in durations if k > 0]) if length else np.zeros(0, np.float32)
+        padded_melody = np.zeros((1, frames, 3), np.float32)
+        padded_melody[0, :length] = melody
+        mask = _pad([True] * length, frames, False)
+        feeds = dict(expanded_phone_ids=_pad(np.repeat(np.asarray(phone_ids, np.int64), durations), frames), voice_id=_scalar(voice_row),
+                     latent_mask=mask, expanded_melody=padded_melody, expanded_phone_position=_pad(position, frames, 0))
+        x = self._integrate(graph, np.asarray(noise, np.float32).reshape(2, length), frames, mask, feeds, int(sampler.get("steps", 8)),
+                            str(sampler.get("default", "heun")).lower() == "heun")
+        sounding = melody[:, 2] > 0.5
+        base = np.zeros(length, np.float32)
+        if sounding.any():   # the written note, carried forward through rests; frames before the first note take its value
+            index = np.maximum.accumulate(np.where(sounding, np.arange(length), -1))
+            index = np.where(index < 0, int(np.argmax(sounding)), index)
+            base = melody[index, 0]
+        voiced = (x[1] > 0) & sounding
+        scale = np.float32(((self.f0_rule or {}).get("sung") or {}).get("pitch_scale", 24.0))
+        pitch = np.where(voiced, base + x[0] / scale, np.float32(0.0)).astype(np.float32)
+        return np.stack([pitch, voiced.astype(np.float32), voiced.astype(np.float32)], -1)
+
     def identity_feeds(self, voice_row: int) -> dict[str, np.ndarray]:
         """{identity_reference: the voice's fixed vector} on a v5 bundle, {} otherwise."""
         if not self.v5:
@@ -835,8 +914,14 @@ class Engine:
                 latent_pitch = self.speech_pitch(sampled, voice, shift)
         else:
             expanded_melody[0, :length] = melody
+            contour_source = "contour" if contour is not None else "score"
+            if contour is None and frames in self.sung_pitch_graphs:   # singing from the score: the bundle's pitch graph
+                if pitch_noise is None:
+                    pitch_noise = rng.standard_normal((2, length)).astype(np.float32)
+                contour = self.score_contour(melody, target, durations, voice_row=voice_id, frames=frames, noise=pitch_noise)
+                contour_source = "pitch_graph"
             if self.f0_rule is not None:   # the contour the flow is given, else the score's own melody
-                latent_pitch = self.sung_pitch(melody if contour is None else contour)
+                latent_pitch = self.score_pitch(melody) if contour is None else self.sung_pitch(contour)
         feeds = dict(common, span_context_hidden=hidden, prefix_latents=prefix_latents, prefix_mask=prefix_mask, expanded_melody=expanded_melody)
         # The flow's own row of a spoken target's style, where the bundle numbers it apart from the duration and pitch graphs'.
         flow_mode_id = self.flow_rows.get(mode_id, mode_id) if melody is None else mode_id
@@ -894,7 +979,7 @@ class Engine:
         if flow_mode_id != mode_id:
             metadata.update(flow_delivery_mode=flow_mode_id)
         if self.v5_2 and melody is not None:
-            metadata.update(contour_source="score" if contour is None else "contour")
+            metadata.update(contour_source=contour_source)
         if creak is not None:
             metadata.update(creak_rule=creak)
         return SentenceResult(latents=x[0, :, :length].copy(), durations=durations, bucket=frames, metadata=metadata, contour=rendered,

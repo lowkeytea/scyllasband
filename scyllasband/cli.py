@@ -113,6 +113,10 @@ def _add_synthesis_args(parser: argparse.ArgumentParser, *, group: bool) -> None
     parser.add_argument("--no-creak-rule", dest="creak_rule", action="store_const", const=False, default=None,
                         help="turn off the bundle's creak rule (controls.creak_rule; on where the bundle says so), which shortens "
                              "the unvoiced stretches inside vowels before the voice is rendered; no effect on a bundle without one")
+    parser.add_argument("--no-edge-silence", dest="edge_silence", action="store_const", const=False, default=None,
+                        help="turn off the bundle's edge-silence rule (controls.edge_silence; on where the bundle says so), which "
+                             "fades the audio before the first and after the last sounding phone of a request to silence in the "
+                             "styles the bundle names; no effect on a bundle without one")
     parser.add_argument("--speed", type=float, default=1.0)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--sampler", choices=SUPPORTED_SAMPLERS)
@@ -280,7 +284,8 @@ def _build_native(args: argparse.Namespace) -> int:
 
 def _options(args: argparse.Namespace) -> dict:
     return dict(steps=args.steps, sampler=args.sampler, speed=args.speed, seed=args.seed, temperature=args.temperature,
-                pause_ms=args.pause_ms, style=args.style, creak_rule=getattr(args, "creak_rule", None))
+                pause_ms=args.pause_ms, style=args.style, creak_rule=getattr(args, "creak_rule", None),
+                edge_silence=getattr(args, "edge_silence", None))
 
 
 def _progress(args: argparse.Namespace):

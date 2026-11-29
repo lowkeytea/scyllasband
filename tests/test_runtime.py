@@ -1185,7 +1185,7 @@ class _FakeGraphs:
                     return np.zeros((1, 512), np.float32)
                 if name == "pitch_context_encoder":
                     return np.zeros((1, 384), np.float32)
-                if name.startswith("pitch_estimator"):
+                if name.startswith(("pitch_estimator", "sung_pitch_estimator")):
                     return -feeds["noise"]
                 if name.startswith("vector_estimator"):
                     return -feeds["noise"]

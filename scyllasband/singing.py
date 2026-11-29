@@ -33,9 +33,11 @@ stressed; and a note written ``x`` is a word sung with no pitch.
 
 A v5_2 bundle (a decoder that takes pitch) sings its ``sung`` row, with the other style names as aliases of it, and states
 whether it sings with guidance (``guidance_enabled``; where false every flow step is one call). Its flow can take a pitch
-contour beside the score (``contours`` of :func:`sing`); without one it sings from the score alone, and the decoder's
-pitch is then the score's own melody: each note's pitch on the frames where the note sounds, bridged in a straight line
-across rests and words sung without pitch.
+contour beside the score (``contours`` of :func:`sing`). Without one, a bundle with a pitch graph for singing from the
+score (``controls.delivery_modes.singing.pitch_model``) samples the contour, which goes to the flow and gives the
+decoder its pitch; a bundle without that graph sings from the score alone, and the decoder's pitch is then the score's
+own melody: each note's pitch on the frames where the note sounds, bridged in a straight line across rests and words
+sung without pitch. A word on several notes is timed one syllable per note (:func:`score_durations`).
 """
 
 from __future__ import annotations
@@ -496,14 +498,54 @@ def word_layout(groups: Sequence[Sequence[str]]) -> tuple[list[str], list[int]]:
     return phones, starts
 
 
+def note_syllables(acoustic: Sequence[int], vowels: Sequence[int], notes: int) -> list[tuple[list[int], list[int]]] | None:
+    """A word's sounding phones (indices ``acoustic``, of which ``vowels``) cut into one (consonants, vowels) pair per note,
+    or None when the word has one note or its vowel groups cannot be matched to its notes. A vowel group is a run of vowel
+    phones; while there are fewer groups than notes, the longest group of three or more is cut after its first two (a run
+    of two stays whole: on two notes it is more often one held syllable). Consonants go with the vowel group after them;
+    the word's closing consonants are timed with the last syllable's."""
+    if notes < 2 or not acoustic:
+        return None
+    vowel_set = set(vowels)
+    runs: list[list[int]] = []
+    current: list[int] | None = None
+    for index in acoustic:
+        if index in vowel_set:
+            if current is None:
+                current = []
+                runs.append(current)
+            current.append(index)
+        else:
+            current = None
+    while runs and len(runs) < notes:
+        longest = max(range(len(runs)), key=lambda j: len(runs[j]))
+        if len(runs[longest]) < 3:
+            break
+        runs[longest:longest + 1] = [runs[longest][:2], runs[longest][2:]]
+    if len(runs) != notes:
+        return None
+    out, previous = [], acoustic[0] - 1
+    for run in runs:
+        out.append(([i for i in acoustic if previous < i < run[0]], list(run)))
+        previous = run[-1]
+    out[-1] = (out[-1][0] + [i for i in acoustic if i > previous], out[-1][1])
+    return out
+
+
 def score_durations(phones: Sequence[str], word_starts: Sequence[int], words: Sequence[Word], total_frames: int,
-                    vowel_share: float, *, hop: int = HOP, sample_rate: int = SAMPLE_RATE) -> list[int]:
+                    vowel_share: float, *, hop: int = HOP, sample_rate: int = SAMPLE_RATE,
+                    notes: Sequence[Note] | None = None) -> list[int]:
     """:func:`phone_durations` as a v5 model's sung rows were timed (``phones`` in the layout of :func:`word_layout`). A
     word starts at its own first frame or where the word before ended, whichever is later, and takes its span or one
     frame per sounding phone, whichever is more. Its consonants take ``1 - vowel_share`` of that equally (1 to 8 frames
     each, fewer while the vowels would be left under a frame each) and its vowels (``VOWELS_V5``) the rest; tokens that
     are only marks take none. The ``<sil>`` after a word runs from where its phones ended to the next word's start; the
-    last one to ``total_frames``, and at least 2 frames."""
+    last one to ``total_frames``, and at least 2 frames.
+
+    ``notes`` (the phrase's notes; v5_2 bundles): a word sung on several notes is timed one syllable per note where its
+    vowel groups match its notes (:func:`note_syllables`): each syllable starts where the one before ended and runs to the
+    next note's start (the last to the word's end), with the same share rule inside it. A word whose syllables do not
+    match its notes keeps the whole-word rule."""
     phones = list(phones)
     first = next((i for i, p in enumerate(phones) if p != SILENCE), len(phones))
     starts = [first, *word_starts, len(phones)]
@@ -527,15 +569,33 @@ def score_durations(phones: Sequence[str], word_starts: Sequence[int], words: Se
                 c -= 1
         else:
             c = max(1, n // max(1, len(consonants)))
-        for i in consonants:
-            durations[i] = c
-        left = n - c * len(consonants)
-        if vowels:
-            share, extra = divmod(max(left, len(vowels)), len(vowels))
-            for k, i in enumerate(vowels):
-                durations[i] = share + (1 if k < extra else 0)
-        elif consonants:
-            durations[consonants[-1]] += max(0, left)
+        spans = [] if notes is None else [note for note in notes if note.midi is not None and note.start >= words[gi].start - 1e-3
+                                          and note.end <= words[gi].end + 1e-3]
+        syllables = note_syllables(acoustic, vowels, len(spans))
+        if syllables:
+            edges = [int(round(note.start * sample_rate / hop)) for note in spans] + [f1]
+            at = f0
+            for k, (onset, nucleus) in enumerate(syllables):
+                room = max(edges[k + 1] - at, len(onset) + len(nucleus))
+                each = min(MAX_CONSONANT_FRAMES, max(1, int(round(room * (1 - vowel_share) / max(1, len(onset))))))
+                while onset and room - each * len(onset) < len(nucleus) and each > 1:
+                    each -= 1
+                for i in onset:
+                    durations[i] = each
+                share, extra = divmod(max(room - each * len(onset), len(nucleus)), len(nucleus))
+                for j, i in enumerate(nucleus):
+                    durations[i] = share + (1 if j < extra else 0)
+                at += sum(durations[i] for i in (*onset, *nucleus))
+        else:
+            for i in consonants:
+                durations[i] = c
+            left = n - c * len(consonants)
+            if vowels:
+                share, extra = divmod(max(left, len(vowels)), len(vowels))
+                for k, i in enumerate(vowels):
+                    durations[i] = share + (1 if k < extra else 0)
+            elif consonants:
+                durations[consonants[-1]] += max(0, left)
         end = f0 + sum(durations[g0:last])
         following = bounds[gi + 1][0] if gi + 1 < len(bounds) else max(end + 2, total_frames)
         durations[last] = max(0, following - end)
@@ -685,7 +745,8 @@ def plan_song(score: Score | Mapping[str, Any], engine: Engine, voice: str, lang
         if engine.v5:   # read and timed as the model's sung rows were: no non-verbal table, the phrase read once
             plain = lambda text, language: engine.phonemize(text, language=language, nonverbal=False)   # noqa: E731
             phones, starts = word_layout(line_phones([w.text for w in phrase.words], plain, language))
-            durations = score_durations(phones, starts, phrase.words, total, share, hop=hop, sample_rate=sample_rate)
+            durations = score_durations(phones, starts, phrase.words, total, share, hop=hop, sample_rate=sample_rate,
+                                        notes=phrase.notes if engine.v5_2 else None)
         else:
             phones, starts = word_phones([w.text for w in phrase.words], engine.phonemize, language)
             durations = phone_durations(phones, starts, phrase.words, total, share, hop=hop, sample_rate=sample_rate)
