@@ -7,6 +7,7 @@ An on-device speech and singing studio for Scylla's Band (release `v4-20261106`,
 - All fourteen voices and each voice's languages, read from the runtime (`scyllasband_voices_json`) rather than hard-coded.
 - Delivery: three sliders, intensity (calm to intense) and pace (slower to faster, words and pauses) in the voice's own standard deviations and pitch in semitones, each from -2 to 2 in 0.1 steps; 0 is the voice's own delivery. A reset button sets all three back to 0 (see Delivery range).
 - A text editor with inline speaker points (voice, language, delivery). Double-tap or long-press to add a point, tap one to edit or remove it. A point applies until the next one; new points copy the last one's settings.
+- On a bundle with more speech styles than plain speech (`speech_styles`), each point also takes a style, such as rap. A style trained without intensity and pace (`speech_styles_without_controls`) turns those sliders off and keeps the pitch shift.
 - An example selector loading the repository's `data/` files: `walkthrough_demo.txt` (tagged multi-voice, multilingual dialogue; also the first-launch document), `test_document.txt` (long narration) and `emotional_text.txt` (emotional prose). Tagged files become editable speaker points.
 - Streaming playback: each sentence the runtime finishes is queued to a mono float `AudioTrack` while the next renders. The playback transcript follows the audible sentence. Stop calls `scyllasband_cancel`, which ends synthesis at the next graph call.
 
@@ -15,7 +16,7 @@ An on-device speech and singing studio for Scylla's Band (release `v4-20261106`,
 The Sing tab builds a song as lines of notes and sings it with the runtime (ABI 3.1), as the iOS sample's Sing tab does:
 
 - Type a line's lyrics (`ba-by` splits a word into syllables, `_` holds a syllable over another note), then tap a note chip to set its pitch on a one-octave keyboard, its length, or to make it a rest, split it, join it with the next note, insert a rest or delete it. Each line shows a sketch of its melody; rests of a quarter second or more separate the lines the voice sings one at a time.
-- The song card opens the settings: title, voice, style (pop or ballad), tempo, sound (**Quality**, the BigVGAN decoder, or **Turbo**, Vocos) and key (transpose, with how the melody sits in the voice's range and a suggested transpose).
+- The song card opens the settings: title, voice, style (pop or ballad, where the bundle sings them as two styles), tempo, sound (**Quality**, the BigVGAN decoder, or **Turbo**, Vocos, on bundles that carry both; a bundle with one decoder for speech and singing sings through it) and key (transpose, with how the melody sits in the voice's range and a suggested transpose).
 - Every change is checked by the runtime (`ScyllasBand.parseScore`, `singFit`; the note it objects to is outlined) without waiting for a song in progress. **Preview** plays the melody as tones (`preview`, no model runs).
 - **Sing** streams the song while it renders when rendering keeps ahead of playback, else renders it, then plays; the take is kept until the song changes, and **Another take** sings it with a new seed.
 - **Examples** loads the release's twenty example scores (`melodies/`, embedded from `scyllasband/models/melodies`); **Songs** starts a new song or opens one saved with **Save** (JSON in the app's files); **Share** sends the score (the runtime's format, which `python -m scyllasband sing --score` reads) and the last take as a WAV.
@@ -111,9 +112,11 @@ scyllasband.close()
 
 Synthesis uses the bundle defaults (Euler, 4 steps); `steps` is an optional parameter. `ScyllasBandDelivery.spec()` produces the ABI delivery string, for example `intensity=1,pace=-0.5` (empty when every control takes the voice's default).
 
+`ScyllasBandSegmentSettings.style` speaks in one of `info.speechStyles` (null is plain speech) through the styled records call; a style listed in `info.speechStylesWithoutControls` takes neither intensity nor pace. `setCreakRule` and `setEdgeSilence` turn a bundle's rules (`info.creakRuleDefault`, `info.edgeSilenceDefault`) on or off for later requests, or back to `ScyllasBandRuleSetting.BUNDLE_DEFAULT`. `ScyllasBandSingOptions.decoderName` picks any of `info.singing.decoders`; `info.singing.hasDecoderChoice` and `hasStyleChoice` say whether a song can choose its decoder and its style.
+
 ## Modules
 
-- `libscyllasband` is the shared C++ runtime (ABI 3.1.0).
+- `libscyllasband` is the shared C++ runtime (ABI 3.3.0).
 - `scyllasband-android` builds it with `-DSCYLLASBAND_BACKEND=litert|onnx`, adds the JNI layer, installs the bundle and exposes the Kotlin API above.
 - `app` owns the marker editor, point dialog, document segmentation, lifecycle and audio playback (Speak), and the song editor (`sing/`: SongDocument, SongEditing, SingScreen, PianoKeysView, ContourView, SongStore).
 

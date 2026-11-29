@@ -143,6 +143,10 @@ class SingScreen(
     private val info: ScyllasBandBundleInfo? get() = host.bundleInfo
     private val canSing: Boolean get() = info?.singing?.supported == true
     private val hasBigVgan: Boolean get() = info?.singing?.hasBigVgan == true
+    /** Quality and Turbo where the bundle carries BigVGAN and Vocos; otherwise songs render with the bundle's own decoder. */
+    private val hasDecoderChoice: Boolean get() = info?.singing?.hasDecoderChoice == true
+    /** Pop and ballad where they are two styles; a bundle with one sung style takes either name as it. */
+    private val hasStyleChoice: Boolean get() = info?.singing?.hasStyleChoice == true
     private val busy: Boolean get() = singing || previewing
 
     // Lifecycle
@@ -281,7 +285,11 @@ class SingScreen(
     }
 
     private fun options(current: SongDocument = song, seed: Long? = null) = ScyllasBandSingOptions(
-        decoder = if (current.decoder == SongDecoder.TURBO || !hasBigVgan) ScyllasBandSingingDecoder.VOCOS else ScyllasBandSingingDecoder.BIGVGAN,
+        decoder = when {
+            !hasDecoderChoice -> ScyllasBandSingingDecoder.DEFAULT
+            current.decoder == SongDecoder.TURBO -> ScyllasBandSingingDecoder.VOCOS
+            else -> ScyllasBandSingingDecoder.BIGVGAN
+        },
         transpose = current.transpose,
         seed = seed,
     )
@@ -293,7 +301,9 @@ class SingScreen(
         notice.visibility = if (bundle != null && !bundle.singing.supported) View.VISIBLE else View.GONE
         songTitle.text = song.title
         val transpose = if (song.transpose == 0) "" else " · transpose ${signed(song.transpose)}"
-        songDetails.text = "${displayName(song.voice)} · ${song.style.title} · ${song.bpm.roundToInt()} bpm · ${song.decoder.title}$transpose"
+        val style = if (hasStyleChoice) " · ${song.style.title}" else ""
+        val sound = if (hasDecoderChoice) " · ${song.decoder.title}" else ""
+        songDetails.text = "${displayName(song.voice)}$style · ${song.bpm.roundToInt()} bpm$sound$transpose"
         songFit.visibility = if (fitSummary.isEmpty()) View.GONE else View.VISIBLE
         songFit.text = fitSummary
         songFit.setTextColor(if (suggestedTranspose == null) songDetails.currentTextColor else activity.getColor(android.R.color.holo_orange_dark))
@@ -302,6 +312,7 @@ class SingScreen(
         soundToggle.check(if (song.decoder == SongDecoder.QUALITY && hasBigVgan) R.id.soundQuality else R.id.soundTurbo)
         renderingSound = false
         for (i in 0 until soundToggle.childCount) soundToggle.getChildAt(i).isEnabled = hasBigVgan && !singing
+        soundToggle.visibility = if (bundle == null || hasDecoderChoice) View.VISIBLE else View.GONE
         val ready = bundle != null && canSing
         previewButton.text = activity.getString(if (previewing) R.string.stop else R.string.sing_preview)
         previewButton.isEnabled = ready && !singing && (previewing || problem == null)
@@ -560,7 +571,9 @@ class SingScreen(
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
+        view.findViewById<View>(R.id.settingsStyleLabel).visibility = if (hasStyleChoice) View.VISIBLE else View.GONE
         view.findViewById<MaterialButtonToggleGroup>(R.id.settingsStyle).apply {
+            visibility = if (hasStyleChoice) View.VISIBLE else View.GONE
             check(if (song.style == SongStyle.POP) R.id.settingsStylePop else R.id.settingsStyleBallad)
             addOnButtonCheckedListener { _, id, checked ->
                 if (checked) change(song.copy(style = if (id == R.id.settingsStylePop) SongStyle.POP else SongStyle.BALLAD))
@@ -569,6 +582,7 @@ class SingScreen(
         view.findViewById<View>(R.id.settingsTempoDown).setOnClickListener { change(song.copy(bpm = (song.bpm - 2).coerceAtLeast(40.0))) }
         view.findViewById<View>(R.id.settingsTempoUp).setOnClickListener { change(song.copy(bpm = (song.bpm + 2).coerceAtMost(200.0))) }
         view.findViewById<MaterialButtonToggleGroup>(R.id.settingsSound).apply {
+            visibility = if (hasDecoderChoice || bundle?.singing?.decoders?.contains("vocos") == true) View.VISIBLE else View.GONE
             check(if (song.decoder == SongDecoder.QUALITY && hasBigVgan) R.id.settingsSoundQuality else R.id.settingsSoundTurbo)
             isEnabled = hasBigVgan
             for (i in 0 until childCount) getChildAt(i).isEnabled = hasBigVgan
@@ -576,7 +590,11 @@ class SingScreen(
                 if (checked) change(song.copy(decoder = if (id == R.id.settingsSoundQuality) SongDecoder.QUALITY else SongDecoder.TURBO))
             }
         }
-        view.findViewById<TextView>(R.id.settingsSoundHelp).setText(if (hasBigVgan) R.string.sing_sound_help else R.string.sing_sound_vocos_only)
+        view.findViewById<TextView>(R.id.settingsSoundHelp).text = when {
+            hasDecoderChoice -> activity.getString(R.string.sing_sound_help)
+            bundle?.singing?.decoders?.contains("vocos") == true -> activity.getString(R.string.sing_sound_vocos_only)
+            else -> activity.getString(R.string.sing_sound_bundle_decoder, bundle?.singing?.defaultDecoder.orEmpty())
+        }
         view.findViewById<View>(R.id.settingsTransposeDown).setOnClickListener { change(song.copy(transpose = (song.transpose - 1).coerceAtLeast(-12))) }
         view.findViewById<View>(R.id.settingsTransposeUp).setOnClickListener { change(song.copy(transpose = (song.transpose + 1).coerceAtMost(12))) }
         view.findViewById<View>(R.id.settingsUseSuggested).setOnClickListener {

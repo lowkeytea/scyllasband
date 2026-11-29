@@ -46,6 +46,7 @@
             android:minHeight="48dp" />
 
         <TextView
+            android:id="@+id/settingsStyleLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="10dp"
@@ -110,6 +111,7 @@
         </LinearLayout>
 
         <TextView
+            android:id="@+id/settingsSoundLabel"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="14dp"

@@ -19,29 +19,48 @@ data class ScyllasBandBundleInfo(
     val voices: List<ScyllasBandVoice>,
     /** The range the runtime clamps each control into: intensity and pace in standard deviations, pitch in semitones. */
     val deliveryRanges: Map<String, ClosedFloatingPointRange<Float>> = ScyllasBandDelivery.DEFAULT_RANGES,
-    /** "scyllasband_measured_controls_v3" (speech) or "_v4" (speech and singing). */
+    /** "scyllasband_measured_controls_v3" (speech), "_v4" or "_v5" ... "_v5_2" (speech and singing). */
     val graphContract: String = "",
     val singing: ScyllasBandSingingInfo = ScyllasBandSingingInfo(),
+    /** The styles [ScyllasBandSegmentSettings.style] may speak in: "spoken" on every bundle, plus styles such as "rap". */
+    val speechStyles: List<String> = listOf("spoken"),
+    /** The speech styles trained with neither intensity nor pace: a segment in one of them sets neither (a pitch shift is fine). */
+    val speechStylesWithoutControls: List<String> = emptyList(),
+    /** The default of the bundle's creak rule, or null when the bundle declares none (see [ScyllasBand.setCreakRule]). */
+    val creakRuleDefault: Boolean? = null,
+    /** The default of the bundle's edge-silence rule, or null when it declares none (see [ScyllasBand.setEdgeSilence]). */
+    val edgeSilenceDefault: Boolean? = null,
+    /** The speech styles the edge-silence rule applies to. */
+    val edgeSilenceStyles: List<String> = emptyList(),
 )
+
+/** A rule the bundle declares, as the runtime applies it to the speech requests that start after it is set. */
+enum class ScyllasBandRuleSetting(internal val value: Int) {
+    BUNDLE_DEFAULT(-1),
+    OFF(0),
+    ON(1),
+}
 
 /** The waveform decoder a sung score renders through. */
 enum class ScyllasBandSingingDecoder(internal val id: String?) {
-    /** The bundle's singing decoder: BigVGAN where the bundle carries it, else Vocos. */
+    /** The bundle's singing decoder ([ScyllasBandSingingInfo.defaultDecoder]). */
     DEFAULT(null),
 
-    /** BigVGAN v2, fine-tuned on the voices: the singing decoder, cleanest on sustained notes, and the slowest. */
+    /** BigVGAN v2, on bundles that carry it: cleanest on sustained notes, and the slowest. */
     BIGVGAN("bigvgan"),
 
-    /** Vocos, the speech decoder ("turbo"): much faster, with some harmonic artefacts on sustained notes in some voices. */
+    /** Vocos, on bundles that carry it: the speech decoder ("turbo"), much faster, with some harmonic artefacts on sustained notes. */
     VOCOS("vocos"),
 }
 
-/** What a bundle can sing (v4 bundles); [supported] is false otherwise. */
+/** What a bundle can sing (v4 bundles and later); [supported] is false on a spoken-only bundle. */
 data class ScyllasBandSingingInfo(
     val supported: Boolean = false,
-    /** Score styles: "pop" (also "sung") and "ballad". */
+    /** Score styles, e.g. "pop" and "ballad", or "sung" with the other style names as aliases of it. */
     val styles: List<String> = emptyList(),
-    /** Decoders with graphs in this bundle: "bigvgan", "vocos". */
+    /** The mode each of [styles] sings in; styles that share a mode are names of one style. */
+    val styleModes: Map<String, String> = emptyMap(),
+    /** Decoders with graphs in this bundle, e.g. "bigvgan" and "vocos", or the one decoder a bundle uses for speech and singing. */
     val decoders: List<String> = emptyList(),
     /** What [ScyllasBandSingingDecoder.DEFAULT] uses. */
     val defaultDecoder: String = "vocos",
@@ -57,6 +76,17 @@ data class ScyllasBandSingingInfo(
     val maxPhraseSeconds: Float = 10f,
 ) {
     val hasBigVgan: Boolean get() = "bigvgan" in decoders
+
+    /** True when the bundle carries BigVGAN and Vocos, so a song can pick between them. */
+    val hasDecoderChoice: Boolean get() = "bigvgan" in decoders && "vocos" in decoders
+
+    /** True when pop and ballad are two styles here (not names of one). */
+    val hasStyleChoice: Boolean
+        get() {
+            val pop = styleModes["pop"] ?: return false
+            val ballad = styleModes["ballad"] ?: return false
+            return pop != ballad
+        }
 }
 
 /**
@@ -66,6 +96,8 @@ data class ScyllasBandSingingInfo(
  */
 data class ScyllasBandSingOptions(
     val decoder: ScyllasBandSingingDecoder = ScyllasBandSingingDecoder.DEFAULT,
+    /** A decoder by name, one of [ScyllasBandSingingInfo.decoders]; when set it replaces [decoder]. */
+    val decoderName: String? = null,
     val steps: Int = 0,
     val guidance: Float? = null,
     val transpose: Int = 0,
@@ -158,6 +190,8 @@ data class ScyllasBandSegmentSettings(
     val voiceId: String,
     val language: String,
     val delivery: ScyllasBandDelivery = ScyllasBandDelivery(),
+    /** null or "spoken": plain speech; otherwise one of [ScyllasBandBundleInfo.speechStyles], such as "rap". */
+    val style: String? = null,
 ) {
     init {
         require(voiceId.isNotBlank()) { "voiceId must not be blank" }

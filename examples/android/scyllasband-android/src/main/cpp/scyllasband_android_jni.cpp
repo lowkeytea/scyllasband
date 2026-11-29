@@ -319,9 +319,94 @@ Java_org_scyllasband_android_ScyllasBandNative_synthesizeStreaming(
     return JNI_FALSE;
 }
 
+// Speaks a records request (a JSON array of {"text", "voice", "language"?, "delivery"?}) in one of the bundle's speech styles.
+extern "C" JNIEXPORT jboolean JNICALL
+Java_org_scyllasband_android_ScyllasBandNative_synthesizeRecordsStyleStreaming(
+    JNIEnv* environment,
+    jobject,
+    jlong handle,
+    jstring records_json,
+    jstring style,
+    jint steps,
+    jlong seed,
+    jboolean has_seed,
+    jobject listener
+) {
+    ScyllasBandRuntime* runtime = runtime_from_handle(handle);
+    if (runtime == nullptr) {
+        throw_java(environment, "Scylla's Band runtime is closed");
+        return JNI_FALSE;
+    }
+    if (listener == nullptr) {
+        throw_java(environment, "Scylla's Band streaming listener is required");
+        return JNI_FALSE;
+    }
+    UtfChars records_chars(environment, records_json);
+    UtfChars style_chars(environment, style);
+    if (records_chars.get() == nullptr) {
+        throw_java(environment, "Records are required");
+        return JNI_FALSE;
+    }
+    jclass listener_class = environment->GetObjectClass(listener);
+    if (listener_class == nullptr) {
+        return JNI_FALSE;
+    }
+    JavaStreamContext context;
+    context.environment = environment;
+    context.listener = listener;
+    context.chunk_started = environment->GetMethodID(listener_class, "onChunkStarted", "(IILjava/lang/String;)Z");
+    context.audio_chunk = environment->GetMethodID(listener_class, "onAudioChunk", "([FII)Z");
+    environment->DeleteLocalRef(listener_class);
+    if (context.chunk_started == nullptr || context.audio_chunk == nullptr) {
+        if (!environment->ExceptionCheck()) {
+            throw_java(environment, "Scylla's Band streaming listener has an incompatible shape");
+        }
+        return JNI_FALSE;
+    }
+    ScyllasBandRecordsRequest request;
+    scyllasband_records_request_init(&request);
+    request.records_json = records_chars.get();
+    request.steps = steps;
+    request.seed = static_cast<uint64_t>(seed);
+    request.has_seed = has_seed == JNI_TRUE ? 1 : 0;
+    const ScyllasBandStatus status =
+        scyllasband_synthesize_records_style_stream(runtime, &request, style_chars.get(), forward_event, &context);
+    if (status == SCYLLASBAND_OK) {
+        return JNI_TRUE;
+    }
+    if (status != SCYLLASBAND_ERROR_CANCELLED && !environment->ExceptionCheck()) {
+        throw_java(environment, last_error_or("Scylla's Band streaming synthesis failed"));
+    }
+    return JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_scyllasband_android_ScyllasBandNative_setCreakRule(JNIEnv* environment, jobject, jlong handle, jint enabled) {
+    ScyllasBandRuntime* runtime = runtime_from_handle(handle);
+    if (runtime == nullptr) {
+        throw_java(environment, "Scylla's Band runtime is closed");
+        return;
+    }
+    if (scyllasband_set_creak_rule(runtime, enabled) != SCYLLASBAND_OK) {
+        throw_java(environment, last_error_or("The creak rule could not be set"));
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_org_scyllasband_android_ScyllasBandNative_setEdgeSilence(JNIEnv* environment, jobject, jlong handle, jint enabled) {
+    ScyllasBandRuntime* runtime = runtime_from_handle(handle);
+    if (runtime == nullptr) {
+        throw_java(environment, "Scylla's Band runtime is closed");
+        return;
+    }
+    if (scyllasband_set_edge_silence(runtime, enabled) != SCYLLASBAND_OK) {
+        throw_java(environment, last_error_or("The edge-silence rule could not be set"));
+    }
+}
+
 namespace {
 
-// decoder: null or "" for the bundle's singing decoder, "bigvgan" or "vocos". guidance <= 0: the bundle's setting
+// decoder: null or "" for the bundle's singing decoder, else one of the bundle's decoders by name (e.g. "bigvgan" or "vocos"). guidance <= 0: the bundle's setting
 // (has_guidance unset); 1 turns guidance off.
 ScyllasBandSingRequest sing_request(const UtfChars& score, const UtfChars& voice, const UtfChars& language, const UtfChars& decoder,
                                     jint steps, jfloat guidance, jint transpose, jboolean use_register, jlong seed, jboolean has_seed) {

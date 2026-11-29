@@ -2,6 +2,7 @@ package org.scyllasband.android
 
 import android.content.Context
 import android.util.Log
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.Closeable
 
@@ -88,33 +89,56 @@ class ScyllasBand private constructor(
         require(settings.language in voice.languages) {
             "${settings.language} is not available for ${settings.voiceId}"
         }
-        return ScyllasBandNative.synthesizeStreaming(
-            nativeHandle,
-            text,
-            settings.voiceId,
-            settings.language,
-            settings.delivery.spec(),
-            steps,
-            seed ?: 0L,
-            seed != null,
-            object : ScyllasBandNativeChunkListener {
-                override fun onChunkStarted(
-                    chunkIndex: Int,
-                    chunkCount: Int,
-                    metadataJson: String?,
-                ): Boolean = onChunkStarted(
-                    chunkIndex,
-                    chunkCount,
-                    metadataJson?.let(::chunkTextFromMetadata),
-                )
+        val listener = object : ScyllasBandNativeChunkListener {
+            override fun onChunkStarted(
+                chunkIndex: Int,
+                chunkCount: Int,
+                metadataJson: String?,
+            ): Boolean = onChunkStarted(
+                chunkIndex,
+                chunkCount,
+                metadataJson?.let(::chunkTextFromMetadata),
+            )
 
-                override fun onAudioChunk(
-                    samples: FloatArray,
-                    chunkIndex: Int,
-                    chunkCount: Int,
-                ): Boolean = onAudioChunk(samples, chunkIndex, chunkCount)
-            },
+            override fun onAudioChunk(
+                samples: FloatArray,
+                chunkIndex: Int,
+                chunkCount: Int,
+            ): Boolean = onAudioChunk(samples, chunkIndex, chunkCount)
+        }
+        val style = settings.style?.trim()?.lowercase()
+        if (style.isNullOrEmpty() || style == "spoken") {
+            return ScyllasBandNative.synthesizeStreaming(
+                nativeHandle, text, settings.voiceId, settings.language, settings.delivery.spec(), steps, seed ?: 0L, seed != null, listener,
+            )
+        }
+        // Another style goes through the styled records call, as one record.
+        require(style in info.speechStyles) { "This bundle speaks in ${info.speechStyles}, not in $style" }
+        val record = JSONObject().put("text", text).put("voice", settings.voiceId).put("language", settings.language)
+        settings.delivery.spec().takeIf { it.isNotEmpty() }?.let { record.put("delivery", it) }
+        return ScyllasBandNative.synthesizeRecordsStyleStreaming(
+            nativeHandle, JSONArray().put(record).toString(), style, steps, seed ?: 0L, seed != null, listener,
         )
+    }
+
+    /**
+     * The bundle's creak rule ([ScyllasBandBundleInfo.creakRuleDefault]) for the speech requests that start after this call:
+     * unvoiced stretches inside vowels are shortened before a spoken target renders. A bundle without the rule ignores it.
+     */
+    @Synchronized
+    fun setCreakRule(setting: ScyllasBandRuleSetting) {
+        checkNotNull(bundleInfo) { "Call initialize() first" }
+        ScyllasBandNative.setCreakRule(nativeHandle, setting.value)
+    }
+
+    /**
+     * The bundle's edge-silence rule ([ScyllasBandBundleInfo.edgeSilenceDefault]) for the speech requests that start after
+     * this call: in its styles, the audio before a request's first sounding phone and after its last fades to silence.
+     */
+    @Synchronized
+    fun setEdgeSilence(setting: ScyllasBandRuleSetting) {
+        checkNotNull(bundleInfo) { "Call initialize() first" }
+        ScyllasBandNative.setEdgeSilence(nativeHandle, setting.value)
     }
 
     /** The phrase plan of [scoreJson] (seconds, samples, register_shift, phrases with text and timing), without singing it. */
@@ -135,7 +159,8 @@ class ScyllasBand private constructor(
      * Sings [scoreJson] ({"text", "bpm", "style", "notes": [[label, note, beats], ...]}) phrase by phrase.
      * [onPhraseStarted] reports the phrase about to be sung; [onPhraseAudio] receives its PCM and its place on the song's
      * timeline. A callback returns false to stop. Returns false when the request was stopped by a callback or [cancel].
-     * [ScyllasBandSingOptions.decoder] VOCOS is the fast ("turbo") option. Blocking: call it off the main thread.
+     * [ScyllasBandSingOptions.decoder] (or decoderName) picks one of the bundle's singing decoders; DEFAULT is the bundle's own.
+     * Blocking: call it off the main thread.
      */
     @Synchronized
     fun singStreaming(
@@ -147,7 +172,8 @@ class ScyllasBand private constructor(
         onPhraseAudio: (phrase: ScyllasBandSungPhrase) -> Boolean,
     ): Boolean {
         val info = requireSinging(scoreJson, voiceId, language)
-        options.decoder.id?.let { decoder ->
+        val decoderName = options.decoderName ?: options.decoder.id
+        decoderName?.let { decoder ->
             require(decoder in info.singing.decoders) { "This bundle has no $decoder decoder (it has ${info.singing.decoders})" }
         }
         return ScyllasBandNative.singStreaming(
@@ -155,7 +181,7 @@ class ScyllasBand private constructor(
             scoreJson,
             voiceId,
             language,
-            options.decoder.id,
+            decoderName,
             options.steps,
             options.guidance ?: 0f,
             options.transpose,
@@ -225,7 +251,7 @@ class ScyllasBand private constructor(
     private fun requireSinging(scoreJson: String, voiceId: String, language: String?): ScyllasBandBundleInfo {
         require(scoreJson.isNotBlank()) { "The score must not be blank" }
         val info = checkNotNull(bundleInfo) { "Call initialize() before singing" }
-        check(info.singing.supported) { "This bundle cannot sing: it needs a v4 bundle (graph contract scyllasband_measured_controls_v4)" }
+        check(info.singing.supported) { "This bundle cannot sing: it needs a bundle that sings (graph contract scyllasband_measured_controls_v4 or later)" }
         val voice = info.voices.firstOrNull { it.id == voiceId } ?: error("Unknown Scylla's Band voice: $voiceId")
         require(language == null || language in voice.languages) { "$language is not available for $voiceId" }
         return info
@@ -300,8 +326,16 @@ class ScyllasBand private constructor(
             },
             graphContract = root.optString("graph_contract"),
             singing = parseSingingInfo(root.optJSONObject("singing")),
+            speechStyles = stringList(root.optJSONArray("speech_styles")).ifEmpty { listOf("spoken") },
+            speechStylesWithoutControls = stringList(root.optJSONArray("speech_styles_without_controls")),
+            creakRuleDefault = root.optJSONObject("creak_rule")?.optBoolean("default", false),
+            edgeSilenceDefault = root.optJSONObject("edge_silence")?.optBoolean("default", false),
+            edgeSilenceStyles = stringList(root.optJSONObject("edge_silence")?.optJSONArray("styles")),
         )
     }
+
+    private fun stringList(array: JSONArray?): List<String> =
+        if (array == null) emptyList() else (0 until array.length()).map { array.getString(it) }
 
     private fun parseSingingInfo(singing: JSONObject?): ScyllasBandSingingInfo {
         if (singing == null) return ScyllasBandSingingInfo()
@@ -313,6 +347,9 @@ class ScyllasBand private constructor(
         return ScyllasBandSingingInfo(
             supported = singing.optBoolean("supported", false),
             styles = strings("styles"),
+            styleModes = singing.optJSONObject("style_modes")?.let { modes ->
+                modes.keys().asSequence().associateWith { modes.getString(it) }
+            } ?: emptyMap(),
             decoders = strings("decoders"),
             defaultDecoder = singing.optString("default_decoder", "vocos"),
             steps = singing.optInt("steps", 0),

@@ -26,6 +26,26 @@ internal object ScyllasBandNative {
         listener: ScyllasBandNativeChunkListener,
     ): Boolean
 
+    /**
+     * Speaks [recordsJson] (a JSON array of {"text", "voice", "language"?, "delivery"?}) in [style], one of the bundle's speech
+     * styles (ABI 3.2). Returns false when the listener or [cancel] stopped the request before it finished.
+     */
+    external fun synthesizeRecordsStyleStreaming(
+        handle: Long,
+        recordsJson: String,
+        style: String,
+        steps: Int,
+        seed: Long,
+        hasSeed: Boolean,
+        listener: ScyllasBandNativeChunkListener,
+    ): Boolean
+
+    /** The bundle's creak rule: 1 on, 0 off, -1 the bundle's default (ABI 3.3). */
+    external fun setCreakRule(handle: Long, enabled: Int)
+
+    /** The bundle's edge-silence rule: 1 on, 0 off, -1 the bundle's default (ABI 3.3). */
+    external fun setEdgeSilence(handle: Long, enabled: Int)
+
     /** The phrase plan of a score as JSON, without singing it. */
     external fun singPlanJson(
         handle: Long,

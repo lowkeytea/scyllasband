@@ -15,7 +15,7 @@ class SpeakerMarkerSpan(
     private val radius = 10f * density
 
     val label: String
-        get() = "${settings.voiceId} · ${settings.language} · ${settings.delivery.summary()}"
+        get() = listOfNotNull(settings.voiceId, settings.language, settings.style, settings.delivery.summary()).joinToString(" · ")
 
     override fun getSize(
         paint: Paint,

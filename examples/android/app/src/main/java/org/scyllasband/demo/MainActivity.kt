@@ -302,7 +302,30 @@ class MainActivity : AppCompatActivity(), SingHost {
         val dialogView = layoutInflater.inflate(R.layout.dialog_speaker_point, null)
         val voiceSpinner = dialogView.findViewById<Spinner>(R.id.voiceSpinner)
         val languageSpinner = dialogView.findViewById<Spinner>(R.id.languageSpinner)
+        val styleSpinner = dialogView.findViewById<Spinner>(R.id.styleSpinner)
+        val styleHint = dialogView.findViewById<TextView>(R.id.styleHint)
         val deliveryControls = DeliveryControls(dialogView, layoutInflater)
+        // A bundle with more speech styles than plain speech gets a style picker; a style trained without intensity and
+        // pace (rap) turns those sliders off and keeps the pitch shift.
+        val styles = info.speechStyles
+        fun selectedStyle(): String = styles.getOrElse(styleSpinner.selectedItemPosition) { "spoken" }
+        fun withoutControls(): Boolean = selectedStyle() in info.speechStylesWithoutControls
+        if (styles.size > 1) {
+            dialogView.findViewById<View>(R.id.styleLabel).visibility = View.VISIBLE
+            styleSpinner.visibility = View.VISIBLE
+            styleSpinner.adapter = simpleAdapter(styles.map { style -> style.replaceFirstChar { it.uppercase() } })
+            styleSpinner.setSelection(styles.indexOf(initial.style ?: "spoken").coerceAtLeast(0), false)
+        }
+        fun updateStyle() {
+            val off = withoutControls()
+            deliveryControls.setIntensityAndPaceEnabled(!off)
+            styleHint.visibility = if (off) View.VISIBLE else View.GONE
+            styleHint.text = getString(R.string.speech_style_without_controls, selectedStyle().replaceFirstChar { it.uppercase() })
+        }
+        styleSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, position: Int, id: Long) = updateStyle()
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
 
         val voices = info.voices
         voiceSpinner.adapter = simpleAdapter(voices.map { it.displayName })
@@ -332,6 +355,7 @@ class MainActivity : AppCompatActivity(), SingHost {
         val initialVoiceIndex = voices.indexOfFirst { it.id == initial.voiceId }.coerceAtLeast(0)
         voiceSpinner.setSelection(initialVoiceIndex, false)
         updateLanguages(initial.language)
+        updateStyle()
 
         val builder = MaterialAlertDialogBuilder(this)
             .setTitle(if (allowDelete) R.string.edit_speaker_point else R.string.add_speaker_point)
@@ -343,10 +367,13 @@ class MainActivity : AppCompatActivity(), SingHost {
         dialog.setOnShowListener {
             dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener {
                 val voice = selectedVoice()
+                val style = selectedStyle().takeIf { it != "spoken" }
+                val delivery = deliveryControls.delivery
                 val settings = ScyllasBandSegmentSettings(
                     voiceId = voice.id,
                     language = voice.languages[languageSpinner.selectedItemPosition],
-                    delivery = deliveryControls.delivery,
+                    delivery = if (withoutControls()) delivery.copy(intensity = null, pace = null) else delivery,
+                    style = style,
                 )
                 onSave(settings)
                 dialog.dismiss()
@@ -677,6 +704,7 @@ class MainActivity : AppCompatActivity(), SingHost {
     private fun settingsToJson(settings: ScyllasBandSegmentSettings) = JSONObject()
         .put("voice", settings.voiceId)
         .put("language", settings.language)
+        .apply { settings.style?.let { put("style", it) } }
         .put(
             "delivery",
             JSONObject().apply {
@@ -697,6 +725,7 @@ class MainActivity : AppCompatActivity(), SingHost {
                 pace = delivery.optDouble("pace").toFloat().takeIf { it.isFinite() },
                 pitch = delivery.optDouble("pitch").toFloat().takeIf { it.isFinite() },
             ).coerceToUiRange(),
+            style = value.optString("style").takeIf { it.isNotEmpty() },
         )
     }
 

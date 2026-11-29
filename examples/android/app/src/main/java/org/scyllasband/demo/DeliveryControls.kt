@@ -51,6 +51,16 @@ class DeliveryControls(root: View, inflater: LayoutInflater) {
         }
     }
 
+    /** False greys out intensity and pace (a speech style trained without them); pitch stays. */
+    fun setIntensityAndPaceEnabled(enabled: Boolean) {
+        for (name in listOf("intensity", "pace")) {
+            val slider = sliders.getValue(name)
+            slider.bar.isEnabled = enabled
+            slider.bar.alpha = if (enabled) 1f else 0.4f
+            slider.value.alpha = if (enabled) 1f else 0.4f
+        }
+    }
+
     private fun axis(name: String): Float = sliders.getValue(name).let { axisValue(it, it.bar.progress) }
 
     private fun setAxis(name: String, value: Float) {

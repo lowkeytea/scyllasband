@@ -21,6 +21,8 @@
     <string name="edit_speaker_point">Edit speaker point</string>
     <string name="voice">Voice</string>
     <string name="language">Language</string>
+    <string name="speech_style">Style</string>
+    <string name="speech_style_without_controls">%1$s takes no intensity or pace; the pitch shift still applies.</string>
     <string name="delivery_presets">Delivery</string>
     <string name="delivery_explanation">0 is the voice\'s own delivery. Intensity runs from calm (left) to intense (right) and pace from slower to faster, in the voice\'s own range; pitch shifts the voice in semitones. The emotion comes from the text.</string>
     <string name="axis_intensity">Intensity</string>
@@ -116,6 +118,7 @@
     <string name="sing_settings_hint">Settings ›</string>
     <string name="sing_sound_help">Quality renders with BigVGAN, the singing decoder: cleanest on held notes, and the slowest (on the GPU here). Turbo renders with Vocos, the speech decoder: much faster, with some harmonic artefacts on sustained notes in some voices.</string>
     <string name="sing_sound_vocos_only">This bundle has no BigVGAN decoder; songs render with Vocos.</string>
+    <string name="sing_sound_bundle_decoder">Songs render with the bundle\'s decoder (%1$s), the one it speaks with.</string>
     <string name="sing_key">Key</string>
     <string name="sing_transpose">Transpose %1$s</string>
     <string name="sing_transpose_down">Transpose down a semitone</string>
