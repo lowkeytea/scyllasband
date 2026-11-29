@@ -13,8 +13,8 @@ import ScyllasBandKit
 ///
 ///     -benchmarkSing <bundle> <unit> <score> <decoder> [requests]
 ///
-/// sings `<score>` (a file name in the embedded scyllasband/melodies, e.g. phrase_pop_02.json) with `<decoder>` (bigvgan
-/// or vocos), voice from the score's name for songs (song_pop_gwen) else gwen, seed 7: first audio, total, speed and memory.
+/// sings `<score>` (a file name in the embedded scyllasband/melodies, e.g. phrase_pop_02.json) with `<decoder>` (bigvgan,
+/// vocos, or default: the bundle's singing decoder), voice from the score's name for songs (song_pop_gwen) else gwen, seed 7: first audio, total, speed and memory.
 enum BenchmarkRunner {
     static let passage = "The last train leaves at midnight, so pack light. Bring a warm coat, and don't forget the map. "
         + "If we miss it, we walk, and nobody wants to walk that far in the rain."
@@ -140,7 +140,7 @@ enum BenchmarkRunner {
         for _ in 0..<requests {
             let request = SBScyllasBandSingRequest(scoreJSON: json, voiceIdentifier: voice)
             request.seed = 7
-            request.decoder = decoder == "vocos" ? .vocos : .bigVGAN
+            request.decoder = decoder == "vocos" ? .vocos : decoder == "bigvgan" ? .bigVGAN : .default
             let start = Date()
             var first: Double?
             var samples = 0

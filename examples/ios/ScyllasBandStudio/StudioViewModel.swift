@@ -224,7 +224,7 @@ final class StudioViewModel: ObservableObject {
     }
 
     private func context(for settings: SegmentSettings) -> String {
-        "\(settings.voiceIdentifier.capitalized) · \(languageLabel(settings.language)) · \(settings.delivery.summary)"
+        "\(settings.voiceIdentifier.capitalized) · \(languageLabel(settings.language)) · \(settings.summary)"
     }
 }
 

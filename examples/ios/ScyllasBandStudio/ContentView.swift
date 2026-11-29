@@ -281,6 +281,6 @@ private struct SegmentCard: View {
     }
 
     private var summary: String {
-        "\(languageLabel(segment.settings.language)) · \(segment.settings.delivery.summary)"
+        "\(languageLabel(segment.settings.language)) · \(segment.settings.summary)"
     }
 }

@@ -1,5 +1,5 @@
 PODS:
-  - ScyllasBandKit (3.1.0)
+  - ScyllasBandKit (3.3.0)
 
 DEPENDENCIES:
   - ScyllasBandKit (from `../../libscyllasband`)
@@ -9,7 +9,7 @@ EXTERNAL SOURCES:
     :path: "../../libscyllasband"
 
 SPEC CHECKSUMS:
-  ScyllasBandKit: 692ce37aa1a35231a19c25bb9fb5bf23d2a46455
+  ScyllasBandKit: 303de190a905cefb072b7f740f27fde49f588cd9
 
 PODFILE CHECKSUM: 2c5702b8af2745fd64733accd5d97e0f08c5922d
 

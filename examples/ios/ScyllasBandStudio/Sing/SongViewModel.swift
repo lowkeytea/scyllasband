@@ -59,6 +59,13 @@ final class SongViewModel: ObservableObject {
     var runtimeSummary: String { controller.summary }
     var voices: [SBScyllasBandVoice] { bundleInfo?.voices ?? [] }
     var hasBigVGAN: Bool { bundleInfo?.singing.hasBigVGAN == true }
+    /// A bundle with BigVGAN and Vocos offers Quality and Turbo; a bundle with one singing decoder sings through it.
+    var hasDecoderChoice: Bool { hasBigVGAN && bundleInfo?.singing.decoders.contains("vocos") == true }
+    /// A bundle that sings pop and ballad as different modes; one with a single sung mode takes either name as that mode.
+    var hasStyleChoice: Bool {
+        guard let modes = bundleInfo?.singing.styleModes, let pop = modes["pop"], let ballad = modes["ballad"] else { return false }
+        return pop != ballad
+    }
 
     private func runtimeReady() {
         guard let info = bundleInfo else { return }
@@ -272,7 +279,7 @@ final class SongViewModel: ObservableObject {
     private func makeRequest(json: String? = nil, seed: UInt64? = nil) -> SBScyllasBandSingRequest {
         let request = SBScyllasBandSingRequest(scoreJSON: json ?? song.scoreJSON(), voiceIdentifier: song.voice)
         request.transpose = song.transpose
-        request.decoder = song.decoder == .turbo || !hasBigVGAN ? .vocos : .bigVGAN
+        request.decoder = hasDecoderChoice ? (song.decoder == .turbo ? .vocos : .bigVGAN) : .default
         if let seed { request.seed = NSNumber(value: seed) }
         return request
     }
@@ -342,7 +349,7 @@ final class SongViewModel: ObservableObject {
         let turbo = request.decoder == .vocos
         let sampleRate = info.sampleRate
         progress = "Preparing…"
-        status = turbo ? "Singing with Turbo (Vocos)…" : "Singing with Quality (BigVGAN)…"
+        status = turbo ? "Singing with Turbo (Vocos)…" : hasDecoderChoice ? "Singing with Quality (BigVGAN)…" : "Singing…"
         let started = Date()
         controller.worker.async { [weak self] in
             var samples = Data()

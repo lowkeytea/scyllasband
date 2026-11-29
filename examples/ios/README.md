@@ -23,6 +23,9 @@ through `scyllasband_voices_json`, and 0 is the voice's own delivery. A
 control you haven't set takes the voice's default (0 for every voice in this
 release). As in the Android sample, the segment settings have one preset,
 **Voice default**, which sets all three controls back to the voice's own.
+On a bundle with more speech styles than plain speech (`speech_styles`), each
+card also has a **Style** picker. A style trained without intensity and pace,
+such as rap, turns both sliders off and keeps the pitch shift.
 **Load example** imports the repository's `data/` documents:
 `walkthrough_demo.txt` (the first-launch document, a tagged dialogue across
 voices and languages that demonstrates the three controls),
@@ -112,7 +115,8 @@ must contain all seven v3 graphs: `g2p`, `duration_predictor`, the pitch
 predictor (`pitch_context_encoder` and `pitch_estimator`),
 `vector_context_encoder`, `vector_estimator` and `vocoder`; the phase fails
 on a v2 bundle, which has no pitch predictor. A v4 bundle that sings through
-BigVGAN must also contain `vocoder_bigvgan`. The example scores in
+BigVGAN must also contain `vocoder_bigvgan`, and a bundle with a pitch graph
+for singing from the score must contain `sung_pitch_estimator`. The example scores in
 `scyllasband/models/melodies` (installed by `python -m scyllasband download`
 with the bundles) are embedded as `scyllasband/melodies` for the Sing
 tab. Simulator
@@ -151,11 +155,14 @@ note chip under a sketch of the line's melody. Tap a chip to set its pitch on a
 one-octave keyboard, its length (a sixteenth to a whole note), or to turn it
 into a rest, split it, join it with the next note or delete it. Lines are sung
 one at a time, separated by their rests. The song card sets the title, voice,
-style (pop or ballad), tempo, sound and transpose:
+style, tempo, sound and transpose:
 
+- **Style** (pop or ballad) appears where the bundle sings them as two styles;
+  a bundle with one sung style takes either name as it.
 - **Quality** renders with BigVGAN, the singing decoder; **Turbo** with Vocos,
   the speech decoder, which is much faster and adds some harmonic artefacts on
-  sustained notes in some voices.
+  sustained notes in some voices. The choice appears on bundles that carry both
+  decoders; a bundle with one decoder for speech and singing sings through it.
 - The key readout says how the melody sits in the voice's range after the
   automatic octave register, and suggests a transpose when it sits outside.
 
@@ -220,8 +227,8 @@ xcrun devicectl device process launch --device <udid> --console --terminate-exis
 `Documents/benchmark/`; the unit is `auto`, `cpu`, `gpu` or `ane`.
 
 `-benchmarkSing <bundle> <unit> <score> <decoder> [requests]` sings an embedded
-example score (`phrase_pop_02.json`, `song_pop_gwen.json`, …) with `bigvgan` or
-`vocos` and reports the same figures for singing. Pass
+example score (`phrase_pop_02.json`, `song_pop_gwen.json`, …) with `bigvgan`,
+`vocos` or `default` (the bundle's singing decoder) and reports the same figures for singing. Pass
 `--environment-variables '{"SCYLLASBAND_COMPUTE_UNITS": "cpu,vector_estimator=ane"}'`
 with `auto` to try another per-model placement.
 

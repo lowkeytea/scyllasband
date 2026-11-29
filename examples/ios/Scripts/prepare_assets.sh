@@ -51,6 +51,10 @@ verify_bundle() {
     if /usr/bin/grep -q "\"${flavor}/vocoder_bigvgan.${extension}\"" "${bundle}/manifest.json"; then
         assets+=(vocoder_bigvgan)
     fi
+    # Bundles with a pitch graph for singing from the score (scyllasband_measured_controls_v5_2) add sung_pitch_estimator.
+    if /usr/bin/grep -q "\"${flavor}/sung_pitch_estimator.${extension}\"" "${bundle}/manifest.json"; then
+        assets+=(sung_pitch_estimator)
+    fi
     for asset in "${assets[@]}"; do
         if [[ ! -d "${bundle}/${flavor}/${asset}.${extension}" ]]; then
             echo "error: the ${flavor} bundle at ${bundle} is missing ${flavor}/${asset}.${extension}" >&2

@@ -32,6 +32,22 @@ struct SegmentSettingsView: View {
                     }
                 }
 
+                if bundleInfo.speechStyles.count > 1 {
+                    Section {
+                        Picker("Style", selection: styleBinding) {
+                            ForEach(bundleInfo.speechStyles, id: \.self) { style in
+                                Text(style.capitalized).tag(style)
+                            }
+                        }
+                    } header: {
+                        Text("Style")
+                    } footer: {
+                        if withoutControls {
+                            Text("\(styleName.capitalized) takes no intensity or pace; the pitch shift still applies.")
+                        }
+                    }
+                }
+
                 Section {
                     ForEach(DeliveryControl.allCases) { control in
                         DeliverySlider(
@@ -40,6 +56,7 @@ struct SegmentSettingsView: View {
                             isVoiceDefault: deliveryValue(control) == control.defaultValue(for: selectedVoice),
                             value: deliveryBinding(control)
                         )
+                        .disabled(withoutControls && control != .pitch)
                     }
                     ForEach(DeliveryPreset.allCases) { preset in
                         presetButton(preset)
@@ -61,6 +78,25 @@ struct SegmentSettingsView: View {
                 }
             }
         }
+    }
+
+    private var styleName: String { settings.style ?? "spoken" }
+
+    /// The style trained without intensity and pace (rap): only the pitch shift applies.
+    private var withoutControls: Bool { settings.styleTakesNoControls(in: bundleInfo) }
+
+    /// "spoken" is stored as no style; a style without intensity and pace clears both.
+    private var styleBinding: Binding<String> {
+        Binding(
+            get: { styleName },
+            set: { value in
+                settings.style = value == "spoken" ? nil : value
+                if settings.styleTakesNoControls(in: bundleInfo) {
+                    settings.delivery.intensity = nil
+                    settings.delivery.pace = nil
+                }
+            }
+        )
     }
 
     /// The control's value, or the voice's default when the segment leaves it unset.

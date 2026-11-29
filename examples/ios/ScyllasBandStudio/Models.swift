@@ -147,13 +147,27 @@ struct SegmentSettings: Codable, Equatable {
     var voiceIdentifier: String
     var language: String
     var delivery = DeliverySettings.voiceDefault
+    /// nil: plain speech. Otherwise one of the bundle's speech styles (`speechStyles`), such as "rap".
+    var style: String? = nil
 
     func request(text: String, seed: UInt64) -> SBScyllasBandRequest {
         let request = SBScyllasBandRequest(text: text, voiceIdentifier: voiceIdentifier)
         request.language = language
         request.delivery = delivery.native
         request.seed = NSNumber(value: seed)
+        request.style = style
         return request
+    }
+
+    /// "rap · pitch -1", or the delivery alone for plain speech.
+    var summary: String {
+        guard let style else { return delivery.summary }
+        return "\(style) · \(delivery.summary)"
+    }
+
+    /// True when the style was trained without intensity and pace: the segment sets neither.
+    func styleTakesNoControls(in info: SBScyllasBandBundleInfo) -> Bool {
+        style.map { info.speechStylesWithoutControls.contains($0) } ?? false
     }
 
     mutating func validate(using info: SBScyllasBandBundleInfo) {
@@ -163,6 +177,13 @@ struct SegmentSettings: Codable, Equatable {
         voiceIdentifier = voice.identifier
         if !voice.languages.contains(language) {
             language = voice.defaultLanguage
+        }
+        if let current = style, current == "spoken" || !info.speechStyles.contains(current) {
+            style = nil
+        }
+        if styleTakesNoControls(in: info) {
+            delivery.intensity = nil
+            delivery.pace = nil
         }
         delivery.normalize(using: info)
     }

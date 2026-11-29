@@ -17,28 +17,29 @@ struct SongSettingsView: View {
                             Text(voice.identifier.capitalized).tag(voice.identifier)
                         }
                     }
-                    Picker("Style", selection: binding(\.style)) {
-                        ForEach(SongStyle.allCases) { style in
-                            Text(style.title).tag(style)
+                    if model.hasStyleChoice {
+                        Picker("Style", selection: binding(\.style)) {
+                            ForEach(SongStyle.allCases) { style in
+                                Text(style.title).tag(style)
+                            }
                         }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
                     Stepper("Tempo \(Int(model.song.bpm)) bpm", value: binding(\.bpm), in: 40...200, step: 2)
                 }
-                Section {
-                    Picker("Sound", selection: binding(\.decoder)) {
-                        ForEach(SongDecoder.allCases) { decoder in
-                            Text(decoder.title).tag(decoder)
+                if model.hasDecoderChoice {
+                    Section {
+                        Picker("Sound", selection: binding(\.decoder)) {
+                            ForEach(SongDecoder.allCases) { decoder in
+                                Text(decoder.title).tag(decoder)
+                            }
                         }
+                        .pickerStyle(.segmented)
+                    } header: {
+                        Text("Sound")
+                    } footer: {
+                        Text("Quality renders with BigVGAN, the singing decoder: cleanest on held notes, and the slowest. Turbo renders with Vocos, the speech decoder: much faster, with some harmonic artefacts on sustained notes in some voices.")
                     }
-                    .pickerStyle(.segmented)
-                    .disabled(!model.hasBigVGAN)
-                } header: {
-                    Text("Sound")
-                } footer: {
-                    Text(model.hasBigVGAN
-                         ? "Quality renders with BigVGAN, the singing decoder: cleanest on held notes, and the slowest. Turbo renders with Vocos, the speech decoder: much faster, with some harmonic artefacts on sustained notes in some voices."
-                         : "This bundle has no BigVGAN decoder here; songs render with Vocos.")
                 }
                 Section {
                     Stepper("Transpose \(model.song.transpose > 0 ? "+" : "")\(model.song.transpose)", value: binding(\.transpose), in: -12...12)

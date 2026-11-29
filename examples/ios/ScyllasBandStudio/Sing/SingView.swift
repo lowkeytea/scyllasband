@@ -138,7 +138,9 @@ struct SingView: View {
 
     private var songDetails: String {
         let transpose = model.song.transpose == 0 ? "" : " · transpose \(model.song.transpose > 0 ? "+" : "")\(model.song.transpose)"
-        return "\(model.song.voice.capitalized) · \(model.song.style.title) · \(Int(model.song.bpm)) bpm · \(model.song.decoder.title)\(transpose)"
+        let style = model.hasStyleChoice ? " · \(model.song.style.title)" : ""
+        let decoder = model.hasDecoderChoice ? " · \(model.song.decoder.title)" : ""
+        return "\(model.song.voice.capitalized)\(style) · \(Int(model.song.bpm)) bpm\(decoder)\(transpose)"
     }
 
     private var actions: some View {
