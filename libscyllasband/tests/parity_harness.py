@@ -214,7 +214,20 @@ class Native:
         self._check(self.lib.scyllasband_test_phonemize(self.runtime, text.encode(), language.encode(), ctypes.byref(out)), "phonemize")
         return json.loads(self._take_text(out))
 
-    def sentence(self, request: dict, noise: np.ndarray | None, prefix: np.ndarray | None):
+    def sentence(self, request: dict, noise: np.ndarray | None, prefix: np.ndarray | None, decoder_noise: np.ndarray | None = None):
+        """``decoder_noise``: the samples a decoder that takes noise is given (through the test noise source)."""
+        def pool(index, seed, has_seed, dim, frames, pointer, _user):
+            values = np.ascontiguousarray(decoder_noise[:frames], np.float32)
+            ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+
+        callback = self.noise_type(pool) if decoder_noise is not None else self.noise_type()
+        self.lib.scyllasband_test_set_noise(self.runtime, callback, None)
+        try:
+            return self._sentence(request, noise, prefix)
+        finally:
+            self.lib.scyllasband_test_set_noise(self.runtime, self.noise_type(), None)
+
+    def _sentence(self, request: dict, noise: np.ndarray | None, prefix: np.ndarray | None):
         out_json, latents, audio = ctypes.c_void_p(), ctypes.c_void_p(), ctypes.c_void_p()
         latent_count, sample_count = ctypes.c_int64(), ctypes.c_int64()
         fp = ctypes.POINTER(ctypes.c_float)
@@ -345,6 +358,37 @@ class Native:
         return json.loads(self.lib.scyllasband_voices_json(self.runtime).decode())
 
 
+class ReferenceNoise:
+    """The Python engine's draws for a target, as the native runtime's test noise source: the pitch predictor's and the
+    flow's rows from the target's generator (a sung phrase draws the flow's only), then, for a decoder that takes noise, its
+    samples from the same generator (asked for with a latent dim of 1)."""
+
+    def __init__(self, sung: bool = False, pitch: bool = False):
+        self.sung, self.generators = sung and not pitch, {}   # ``pitch``: sung phrases draw the pitch rows too
+
+    def __call__(self, index, seed, has_seed, dim, frames, pointer, _user):
+        key = int(seed) if has_seed else None
+        if dim == 1:
+            values = self.generators.pop(key, None) or np.random.default_rng(key)
+            values = values.standard_normal(frames).astype(np.float32)
+        else:
+            self.generators[key] = generator = np.random.default_rng(key)
+            values = np.zeros((dim, frames), np.float32)
+            first = 2 if self.sung else 0
+            values[first:] = generator.standard_normal((dim - first, frames)).astype(np.float32)
+        ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+
+
+class NoisePool:
+    """Stands in for the generator a decoder's noise is drawn from, so both runtimes decode with the same samples."""
+
+    def __init__(self, seed: int, count: int):
+        self.values = np.random.default_rng(seed).standard_normal(count).astype(np.float32)
+
+    def standard_normal(self, count: int) -> np.ndarray:
+        return self.values[:count]
+
+
 def snr_db(reference: np.ndarray, candidate: np.ndarray) -> float:
     n = min(reference.size, candidate.size)
     if reference.size != candidate.size:
@@ -470,10 +514,11 @@ def compare_targets(native: Native, engine, plan, voice: str, label: str, failur
     from scyllasband.delivery import delivery_spec
     language = plan.chunks[0].language
     rows = []
-    tail = contour = None
+    tail = contour = pitch_tail = None
     mode, controlled = engine.speech_style(style)
+    pitched = engine.decoder_takes_pitch(engine.default_decoder)   # the decoder is fed the targets' pitch and noise
     for index, (chunk, sentence, python_durations, delivery, chain_start) in enumerate(python_targets(engine, plan, style=style)):
-        tail, contour = (None, None) if chain_start else (tail, contour)
+        tail, contour, pitch_tail = (None, None, None) if chain_start else (tail, contour, pitch_tail)
         request = dict(phones=sentence.phones, word_starts=sentence.word_starts, before_ids=sentence.before_ids, after_ids=sentence.after_ids,
                        min_pauses=sentence.min_pauses, voice=voice, language=language, delivery=delivery_spec(chunk.delivery), steps=args.steps,
                        sampler=args.sampler, speed=1.0)
@@ -486,8 +531,13 @@ def compare_targets(native: Native, engine, plan, voice: str, label: str, failur
         result = engine.synthesize_sentence(sentence, voice=voice, language=language, delivery=delivery, prefix=tail, steps=args.steps,
                                             sampler=args.sampler, pitch_noise=noise[:2], noise=noise[2:], durations=python_durations,
                                             delivery_mode=mode, pitch_prefix=contour)
-        python_audio = engine.decode(result.latents, voice=voice, language=language, left=tail)
-        native_meta, native_latents, native_audio = native.sentence(dict(request, durations=python_durations), noise, tail)
+        pool = NoisePool(SEED + 31 * index + 1, (engine.decode_context + length) * 512) if pitched else None
+        python_audio = engine.decode(result.latents, voice=voice, language=language, left=tail, pitch=result.pitch, left_pitch=pitch_tail,
+                                     rng=pool)
+        if pitched:
+            request.update(prefix_pitch=[] if pitch_tail is None else [float(v) for v in pitch_tail])
+        native_meta, native_latents, native_audio = native.sentence(dict(request, durations=python_durations), noise, tail,
+                                                                    decoder_noise=pool.values if pitched else None)
         latent_rel = rel_error(result.latents, native_latents)
         snr = snr_db(python_audio, native_audio)
         rows.append(dict(voice=voice, text=label, target=index, chunk_id=chunk.chunk_id, phones=len(sentence.phones), frames=length,
@@ -511,6 +561,8 @@ def compare_targets(native: Native, engine, plan, voice: str, label: str, failur
                 contour = (result.contour if contour is None else np.concatenate([contour, result.contour], -1))[:, -engine.pitch_prefix_frames:]
         joined = result.latents if tail is None else np.concatenate([tail, result.latents], -1)
         tail = joined[:, -max(engine.prefix_frames, engine.decode_context):]
+        if pitched:
+            pitch_tail = (result.pitch if pitch_tail is None else np.concatenate([pitch_tail, result.pitch]))[-tail.shape[-1]:]
     return rows
 
 
@@ -580,9 +632,7 @@ def check_long_form(native: Native, runtime, report: dict, failures: list[str], 
     # The reference's noise injected: the native loop should speak the same targets and the whole passage should match.
     reference = runtime.synthesize(SynthesisRequest(text=text, voice_id="scylla", seed=SEED, steps=args.steps, sampler=args.sampler))
 
-    def noise(index, seed, has_seed, dim, frames, pointer, _user):
-        values = np.random.default_rng(int(seed) if has_seed else None).standard_normal((dim, frames)).astype(np.float32) * np.float32(1.0)
-        ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+    noise = ReferenceNoise()
 
     injected, injected_meta = native.synthesize(text, "scylla", SEED, noise=noise, steps=args.steps, sampler=args.sampler)
     python_targets_ = reference.metadata["chunks"]
@@ -669,9 +719,7 @@ def check_records(native: Native, runtime, report: dict, failures: list[str], ar
     pause_ms = 250.0
     reference = runtime.render_records(records, seed=SEED, steps=args.steps, sampler=args.sampler, pause_ms=pause_ms)
 
-    def noise(index, seed, has_seed, dim, frames, pointer, _user):
-        values = np.random.default_rng(int(seed) if has_seed else None).standard_normal((dim, frames)).astype(np.float32)
-        ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+    noise = ReferenceNoise()
 
     injected, metas = native.records_stream(records, SEED, noise=noise, steps=args.steps, sampler=args.sampler, pause_ms=pause_ms)
     python_chunks = [(c["chunk"]["chunk_id"], c["chunk"]["chain_id"]) for c in reference.metadata["chunks"]]
@@ -716,9 +764,7 @@ def check_records(native: Native, runtime, report: dict, failures: list[str], ar
 def check_lines(native: Native, runtime, report: dict, failures: list[str], args) -> None:
     """v5 bundles: each line of V5_LINES spoken whole by both loops with the reference's noise injected. Per line: whether the
     targets (ids and texts), their phones and their durations are identical, and the waveform's SNR and largest difference."""
-    def noise(index, seed, has_seed, dim, frames, pointer, _user):
-        values = np.random.default_rng(int(seed) if has_seed else None).standard_normal((dim, frames)).astype(np.float32)
-        ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+    noise = ReferenceNoise()
 
     rows = []
     for label, voice, language, style, text in V5_LINES:
@@ -803,16 +849,20 @@ def check_singing(native: Native, runtime, report: dict, failures: list[str], ar
         for item in plan.phrases:
             noise = np.zeros((2 + engine.latent_dim, item.frames), np.float32)
             noise[2:] = np.random.default_rng(SING_SEED + item.index).standard_normal((engine.latent_dim, item.frames)).astype(np.float32)
+            if getattr(engine, "sung_pitch_graphs", None):   # the pitch graph for singing from the score draws the first two rows
+                noise[:2] = np.random.default_rng(SING_SEED + 53 * item.index + 2).standard_normal((2, item.frames)).astype(np.float32)
             result = engine.synthesize_sentence(item.sentence, voice=voice, language=language, delivery=delivery, steps=steps, sampler=sampler,
-                                                noise=noise[2:], durations=item.durations, melody=item.melody, delivery_mode=plan.mode_id,
+                                                pitch_noise=noise[:2], noise=noise[2:], durations=item.durations, melody=item.melody, delivery_mode=plan.mode_id,
                                                 guidance=guidance, guidance_until=guidance_until)
             for decoder in python_decoders:
-                python_audio = engine.decode(result.latents, voice=voice, language=language, decoder=decoder)
+                pool = NoisePool(SING_SEED + 97 * item.index + 1, item.frames * 512) if engine.decoder_takes_pitch(decoder) else None
+                python_audio = engine.decode(result.latents, voice=voice, language=language, decoder=decoder, pitch=result.pitch, sung=True,
+                                             rng=pool)
                 request = dict(phones=list(item.sentence.phones), word_starts=list(item.sentence.word_starts), before_ids=[], after_ids=[],
                                voice=voice, language=language, delivery=None, steps=steps, sampler=sampler, speed=1.0, durations=list(item.durations),
                                melody=[float(v) for v in np.asarray(item.melody, np.float32).reshape(-1)], delivery_mode=plan.mode_id,
                                guidance=guidance, decoder=decoder, **({} if guidance_until is None else dict(guidance_until=guidance_until)))
-                meta, native_latents, native_audio = native.sentence(request, noise, None)
+                meta, native_latents, native_audio = native.sentence(request, noise, None, decoder_noise=None if pool is None else pool.values)
                 latent_rel, snr = rel_error(result.latents, native_latents), snr_db(python_audio, native_audio)
                 rows.append(dict(score=name, phrase=item.index, frames=item.frames, bucket=result.bucket, decoder=decoder, latent_rel=latent_rel,
                                  snr_db=snr, max_abs=max_abs(python_audio, native_audio), samples=int(native_audio.size)))
@@ -824,10 +874,7 @@ def check_singing(native: Native, runtime, report: dict, failures: list[str], ar
                     failures.append(f"sung audio SNR {snr:.1f} dB: {name}/{item.index}/{decoder}")
     out["phrases"] = dict(count=len(rows), worst={d: worst_of([r for r in rows if r["decoder"] == d]) for d in python_decoders}, rows=rows)
     # Whole songs with the reference's noise injected (phrase i draws from seed + i).
-    def noise(index, seed, has_seed, dim, frames, pointer, _user):
-        values = np.zeros((dim, frames), np.float32)
-        values[2:] = np.random.default_rng(int(seed) if has_seed else None).standard_normal((dim - 2, frames)).astype(np.float32)
-        ctypes.memmove(pointer, values.ctypes.data, values.nbytes)
+    noise = ReferenceNoise(sung=True, pitch=bool(getattr(engine, "sung_pitch_graphs", None)))
 
     songs = []
     for name in ("pop", "song", *(SCORES_V5 if engine.v5 else ()), *(sorted(set(scores) - set(SCORES) - set(SCORES_V5)) if args.sing_melodies else ())):

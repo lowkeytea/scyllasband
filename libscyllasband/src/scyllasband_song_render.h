@@ -31,6 +31,7 @@ public:
     int64_t max_phrase_frames() const override;
     bool has_decoder(const std::string& decoder) const override { return engine_.has_decoder(decoder); }
     std::vector<std::string> available_decoders() const override { return engine_.available_decoders(); }
+    std::string default_decoder() const override { return engine_.default_decoder(); }
 
 private:
     Engine& engine_;

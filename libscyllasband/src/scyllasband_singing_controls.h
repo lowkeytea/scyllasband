@@ -26,7 +26,10 @@ struct SingingControls {
     bool v5 = false;
     std::vector<std::pair<std::string, std::string>> aliases;
     bool guidance_stated = false;      // the manifest gives singing.guidance (a v5 bundle must, unless the request does)
-    std::string guidance_steps = "all";  // the evaluations guidance runs on: all, or first_half (flow time below 0.5)
+    std::string guidance_steps = "all";  // the evaluations guidance runs on: all, first_half (flow time below 0.5) or none
+    // v5_2: a word sung on several notes is timed one syllable per note where its syllables match its notes.
+    bool syllable_timing = false;
+    bool guidance_enabled = true;        // false (singing.guidance_enabled): the bundle sings without guidance, one flow call a step
     std::optional<int> register_floor;   // the lowest MIDI note the register may put a song on (singing.register_floor)
     // Whether the preferred decoder must be there (v5, unless controls.decoders marks it "required": false); otherwise a
     // preferred decoder this backend lacks gives way to vocos.

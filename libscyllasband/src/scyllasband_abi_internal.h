@@ -6,6 +6,7 @@
 #include "scyllasband_engine.h"
 #include "scyllasband_test_api.h"
 
+#include <atomic>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -20,6 +21,8 @@ struct ScyllasBandRuntime {
     std::unique_ptr<scyllasband::Engine> engine;
     std::string voices_json;
     std::mutex mutex;  // serializes graph work; calls that read only the engine's configuration do not take it
+    std::atomic<int32_t> creak_rule{-1};  // scyllasband_set_creak_rule: 1 on, 0 off, negative the bundle's default
+    std::atomic<int32_t> edge_silence{-1};  // scyllasband_set_edge_silence, the same values
     ScyllasBandTestNoise test_noise = nullptr;
     void* test_noise_user = nullptr;
 };

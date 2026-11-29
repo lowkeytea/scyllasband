@@ -163,7 +163,8 @@ G2P::G2P(const std::string& bundle_dir, const Json& manifest, const std::map<std
     }
     // A v5 model was trained on its own phones for non-verbal sounds ("Uh-uh", "Hmm", "Psst"); earlier models were not.
     const std::string contract = controls.get("graph_input_contract").str();
-    if (contract == "scyllasband_measured_controls_v5" || contract == "scyllasband_measured_controls_v5_1") {
+    if (contract == "scyllasband_measured_controls_v5" || contract == "scyllasband_measured_controls_v5_1" ||
+        contract == "scyllasband_measured_controls_v5_2") {
         const NonverbalPhoneTable& table = nonverbal_phone_table();
         for (const auto& [word, phones] : table.words) {
             std::vector<std::vector<std::string>> parts(1);

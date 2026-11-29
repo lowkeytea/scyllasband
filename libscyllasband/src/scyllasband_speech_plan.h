@@ -41,6 +41,8 @@ struct SynthesisOptions {
     bool normalize = true;
     double pause_ms = 0.0;   // silence before the first target of every chain after the first
     std::string style;       // a speech style of the bundle (Engine::speech_styles; v5: spoken, rap); empty: spoken
+    std::optional<bool> creak_rule;  // the bundle's creak rule on or off (controls.creak_rule); unset: the bundle's default
+    std::optional<bool> edge_silence;  // the bundle's edge-silence rule on or off (controls.edge_silence); unset: its default
 };
 
 // planner.plan_records: `records` is a JSON array of {"text", "voice", "language"?, "delivery"?, "intensity"?, "pace"?,

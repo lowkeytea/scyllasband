@@ -194,6 +194,7 @@ struct FakeCall {
     float time = 0.0f;
     bool present = false;
     float identity = 0.0f;
+    bool contour_zero = false;  // v5_2 flow calls: the contour input was all zero
 };
 
 class FakeGraph : public Graph {
@@ -217,8 +218,16 @@ public:
                 const uint8_t* set = static_cast<const uint8_t*>(inputs[6].data);
                 call.present = std::any_of(set, set + 5, [](uint8_t value) { return value != 0; });
                 const std::size_t v5 = plain + (pitch ? 4 : 2);
-                if (inputs.size() == v5) call.identity = *static_cast<const float*>(inputs[v5 - 2].data);
+                const bool with_contour = flow && inputs.size() == v5 + 1;   // v5_2: the sung contour follows the style row
+                if (inputs.size() == v5 || with_contour) call.identity = *static_cast<const float*>(inputs[v5 - 2].data);
                 if (inputs.size() == v5 || (flow && inputs.size() == plain + 1)) call.mode = *static_cast<const int64_t*>(inputs.back().data);
+                if (with_contour) {
+                    call.mode = *static_cast<const int64_t*>(inputs[v5 - 1].data);
+                    std::size_t values = 1;
+                    for (int64_t dim : inputs.back().shape) values *= static_cast<std::size_t>(dim);
+                    const float* data = static_cast<const float*>(inputs.back().data);
+                    call.contour_zero = std::all_of(data, data + values, [](float v) { return v == 0.0f; });
+                }
             }
             if (flow) {
                 call.time = *static_cast<const float*>(inputs[1].data);
@@ -234,10 +243,22 @@ public:
         if (name_ == "duration_predictor") return GraphOutput{first.shape, std::vector<float>(count, frames_per_phone_)};
         if (name_ == "vector_context_encoder") return GraphOutput{{1, 512}, std::vector<float>(512, 0.0f)};
         if (name_ == "pitch_context_encoder") return GraphOutput{{1, 384}, std::vector<float>(384, 0.0f)};
-        if (name_.rfind("vector_estimator", 0) == 0 || name_.rfind("pitch_estimator", 0) == 0) {
+        if (name_.rfind("vector_estimator", 0) == 0 || name_.rfind("pitch_estimator", 0) == 0 || name_.rfind("sung_pitch_estimator", 0) == 0) {
             const float* x = static_cast<const float*>(first.data);
             GraphOutput out{first.shape, std::vector<float>(count)};
             for (std::size_t i = 0; i < count; ++i) out.values[i] = -x[i];
+            return out;
+        }
+        if (name_.rfind("vocoder", 0) == 0 && inputs.size() == 4) {
+            // A decoder that takes pitch and noise: frames * 512 samples, each its block's pitch / 1000 plus its noise / 100.
+            const int64_t samples = first.shape.back() * 512;
+            const uint8_t* mask = static_cast<const uint8_t*>(inputs[1].data);
+            const float* f0 = static_cast<const float*>(inputs[2].data);
+            const float* noise = static_cast<const float*>(inputs[3].data);
+            GraphOutput out{{1, samples}, std::vector<float>(static_cast<std::size_t>(samples), 0.0f)};
+            for (int64_t i = 0; i < samples; ++i) {
+                if (mask[i / 512]) out.values[static_cast<std::size_t>(i)] = f0[i / 256] / 1000.0f + noise[i] / 100.0f;
+            }
             return out;
         }
         if (name_.rfind("vocoder_bigvgan", 0) == 0) {   // BigVGAN returns frames * 512 samples
@@ -1344,11 +1365,353 @@ void v5_suite(const Json& fixture) {
     }
 }
 
+std::vector<float> floats(const Json& value) {
+    std::vector<float> out;
+    for (const Json& item : value.elements()) out.push_back(static_cast<float>(item.num()));
+    return out;
+}
+
+bool close_to(const std::vector<float>& got, const std::vector<float>& want, double relative) {
+    if (got.size() != want.size()) return false;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        if (std::abs(static_cast<double>(got[i]) - want[i]) > relative * std::max(1.0, std::abs(static_cast<double>(want[i])))) return false;
+    }
+    return true;
+}
+
+// A v5_2 bundle against the Python runtime on the fake bundle of tests/test_v5_2.py (generate_fixtures.v5_2_cases): pitch per
+// block, the creak rule, the pitch a target keeps, what a decoder that takes pitch and noise is fed, and singing.
+void v5_2_suite(const Json& fixture) {
+    for (const Json& c : fixture.get("blocks").elements()) {
+        const bool sung = c.get("rule").str() == "sung";
+        const std::vector<float> got = sung ? sung_block_f0(floats(c.get("hz"))) : speech_block_f0(floats(c.get("hz")));
+        expect(close_to(got, floats(c.get("expected")), 2e-6), c.get("rule").str() + " blocks of " + label(c.get("hz")));
+    }
+    for (const Json& c : fixture.get("creak").elements()) {
+        CreakRule rule;
+        rule.target = c.get("rule").get("target").num();
+        rule.min_median_st = c.get("rule").get("min_median_st").num();
+        rule.sonorant_chars = unicode::decode(c.get("rule").get("sonorant_chars").str());
+        std::vector<float> contour = floats(c.get("contour"));
+        std::vector<int> durations;
+        for (int64_t value : ints(c.get("durations"))) durations.push_back(static_cast<int>(value));
+        const CreakRecord record = creak_trim(contour, strings(c.get("phones")), durations, rule, 6.0, 10.0, 0.5);
+        const Json& want = c.get("record");
+        const std::vector<float> expected = floats(c.get("expected"));
+        const std::size_t T = contour.size() / 2;
+        bool same = contour.size() == expected.size() && record.applied == want.get("applied").boolean() && record.measured == !want.get("share").is_null();
+        for (std::size_t t = 0; same && t < T; ++t) {
+            same = contour[t] == expected[t] && (contour[T + t] > 0.0f) == (expected[T + t] > 0.0f) && std::abs(contour[T + t] - expected[T + t]) <= 1e-6f;
+        }
+        if (same && record.measured) {
+            same = std::abs(record.share - want.get("share").num()) < 6e-4 && std::abs(record.after - want.get("after").num()) < 6e-4 &&
+                   std::abs(record.median_st - want.get("median_st").num()) < 6e-3;
+        }
+        expect(same, "creak rule on " + label(c.get("phones")) + " target " + c.get("rule").get("target").dump());
+    }
+
+    const Json& files = fixture.get("bundles");
+    std::map<std::string, std::unique_ptr<FakeBundle>> bundles;
+    for (const auto& [name, content] : files.items()) bundles[name] = std::make_unique<FakeBundle>(content);
+    auto open = [&](const std::string& name, std::vector<FakeCall>* log = nullptr) { return fake_engine(*bundles.at(name), files.get(name), log); };
+    for (const std::string& name : strings(fixture.get("refused"))) {
+        bool refused = false;
+        try {
+            open(name);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a v5_2 bundle with " + name + " is refused");
+    }
+
+    auto engine = open("default");
+    expect(engine->v5() && engine->v5_2() && engine->default_decoder() == "pulse" && engine->available_decoders() == std::vector<std::string>{"pulse"} &&
+               engine->speech_styles() == std::vector<std::string>({"spoken", "rap"}) && engine->creak_rule() && engine->creak_rule()->on_by_default &&
+               engine->creak_rule()->rows == std::set<int64_t>{0},
+           "the v5_2 bundle's settings");
+    expect(!open("no_rule")->creak_rule() && !open("rule_off")->creak_rule()->on_by_default, "bundles without the rule, or with it off by default");
+    for (const Json& c : fixture.get("pitch").elements()) {
+        expect(close_to(engine->speech_pitch(floats(c.get("contour")), 12, "scylla", c.get("shift").num()), floats(c.get("speech")), 2e-6),
+               "speech pitch with shift " + c.get("shift").dump());
+        expect(close_to(engine->sung_pitch(floats(c.get("melody")), 12), floats(c.get("sung")), 2e-6), "sung pitch");
+    }
+    // The decoder is fed the block pitch of the context and the target; with silent noise the fake's audio is that pitch.
+    engine->set_decoder_noise([](int, uint64_t, bool, int64_t samples, float* out) { std::fill_n(out, samples, 0.0f); });
+    for (const Json& c : fixture.get("decodes").elements()) {
+        const int64_t frames = c.get("frames").integer(), left = c.get("left").integer();
+        const std::vector<float> latents(24 * static_cast<std::size_t>(frames), 0.5f), context(24 * static_cast<std::size_t>(left), 0.25f);
+        const std::vector<float> pitch = floats(c.get("pitch")), left_pitch = floats(c.get("left_pitch"));
+        DecodeRequest request;
+        request.voice = "scylla";
+        request.language = "en_us";
+        request.left = &context;
+        request.left_frames = left;
+        request.pitch = &pitch;
+        request.left_pitch = &left_pitch;
+        request.sung = c.get("sung").boolean();
+        const std::vector<float> audio = engine->decode(latents, frames, request);
+        std::vector<float> blocks;
+        for (std::size_t i = 0; i + 255 < audio.size(); i += 256) blocks.push_back(audio[i] * 1000.0f);
+        expect(static_cast<int64_t>(audio.size()) == c.get("samples").integer() && close_to(blocks, floats(c.get("blocks")), 1e-5),
+               "decode of " + std::to_string(frames) + " frames after " + std::to_string(left) + (request.sung ? " (sung)" : ""));
+    }
+    {
+        const std::vector<float> latents(24 * 3, 0.5f), pitch(3, 200.0f);
+        DecodeRequest request;
+        request.voice = "scylla";
+        request.language = "en_us";
+        bool refused = false;
+        try {
+            engine->decode(latents, 3, request);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a decoder that takes pitch refuses a decode without it");
+        // Its noise: a seed reproduces the audio, another seed changes it.
+        engine->set_decoder_noise(nullptr);
+        request.pitch = &pitch;
+        request.noise_seed = 11;
+        const std::vector<float> first = engine->decode(latents, 3, request), again = engine->decode(latents, 3, request);
+        request.noise_seed = 12;
+        expect(first == again && first != engine->decode(latents, 3, request), "the decoder's noise follows its seed");
+    }
+
+    // Speech through the streaming loop: every target is frames * 512 samples, the flow is fed a zero contour, and the creak
+    // rule runs unless the request or the bundle turns it off.
+    auto speak = [&](const std::string& bundle, std::optional<bool> creak, uint64_t seed, std::vector<FakeCall>* log, std::vector<Json>* targets,
+                     const std::string& style = "") {
+        auto spoken = open(bundle, log);
+        SynthesisOptions options;
+        options.style = style;
+        options.steps = 1;
+        options.seed = seed;
+        options.creak_rule = creak;
+        std::vector<float> audio;
+        synthesize_plan_stream(*spoken, plan_records(*spoken, fixture.get("stream").get("records")), options, [&](const StreamEvent& event) {
+            if (event.type == StreamEvent::kAudio) {
+                audio.insert(audio.end(), event.audio->begin(), event.audio->end());
+                if (targets) targets->push_back(event.metadata);
+            }
+            return true;
+        });
+        return audio;
+    };
+    std::vector<FakeCall> log;
+    std::vector<Json> on, off, none, asked, quiet;
+    const std::vector<float> audio = speak("default", std::nullopt, 3, &log, &on);
+    int64_t frames = 0;
+    bool with_rule = !on.empty();
+    std::vector<int64_t> target_frames;
+    for (const Json& target : on) {
+        frames += target.get("latent_frames").integer();
+        target_frames.push_back(target.get("latent_frames").integer());
+        with_rule = with_rule && target.get("creak_rule").is_object();
+    }
+    expect(target_frames == ints(fixture.get("stream").get("frames")) && static_cast<int64_t>(audio.size()) == frames * 512 && with_rule,
+           "a spoken passage: targets, samples and the creak record");
+    bool flows = false, zero = true;
+    for (const FakeCall& call : log) {
+        if (call.name.rfind("vector_estimator", 0) != 0) continue;
+        flows = true;
+        zero = zero && call.contour_zero && call.mode == 0 && call.identity == 0.25f;
+    }
+    expect(flows && zero, "the flow of a spoken target is fed a zero contour, the spoken row and the identity vector");
+    expect(speak("default", std::nullopt, 3, nullptr, nullptr) == audio && speak("default", std::nullopt, 4, nullptr, nullptr) != audio,
+           "a seed reproduces the passage");
+    speak("default", false, 3, nullptr, &off);
+    speak("no_rule", true, 3, nullptr, &none);
+    speak("rule_off", true, 3, nullptr, &asked);
+    speak("rule_off", std::nullopt, 3, nullptr, &quiet);
+    auto recorded = [](const std::vector<Json>& targets) {
+        return !targets.empty() && std::all_of(targets.begin(), targets.end(), [](const Json& t) { return t.get("creak_rule").is_object(); });
+    };
+    auto unrecorded = [](const std::vector<Json>& targets) {
+        return !targets.empty() && std::all_of(targets.begin(), targets.end(), [](const Json& t) { return t.get("creak_rule").is_null(); });
+    };
+    expect(unrecorded(off) && unrecorded(none) && recorded(asked) && unrecorded(quiet), "the creak rule follows the request, then the bundle");
+
+    // Rap: its own row on each graph (the duration and pitch graphs' from ids, the flow's from flow_ids), neither intensity nor
+    // pace, and no creak rule.
+    {
+        std::vector<FakeCall> rap_log;
+        std::vector<Json> rap;
+        const std::vector<float> rapped = speak("default", std::nullopt, 3, &rap_log, &rap, "rap");
+        const Json& rows = fixture.get("rap");
+        bool same = !rap.empty() && unrecorded(rap), any_flow = false;
+        int64_t rap_frames = 0;
+        for (const Json& target : rap) {
+            rap_frames += target.get("latent_frames").integer();
+            same = same && target.get("delivery_mode").integer() == rows.get("row").integer() &&
+                   target.get("flow_delivery_mode").integer() == rows.get("flow_row").integer();
+        }
+        for (const FakeCall& call : rap_log) {
+            const bool flow = call.name.rfind("vector_estimator", 0) == 0;
+            if (flow || call.name.rfind("pitch_estimator", 0) == 0 || call.name == "duration_predictor") {
+                same = same && !call.present && call.mode == (flow ? rows.get("flow_row").integer() : rows.get("row").integer());
+            }
+            any_flow = any_flow || flow;
+        }
+        expect(same && any_flow && static_cast<int64_t>(rapped.size()) == rap_frames * 512, "rap takes its own row on each graph and no creak rule");
+    }
+
+    // The edge-silence rule: the helper against the Python one, and a rap stream whose first and last targets are faded.
+    for (const Json& c : fixture.get("edges").elements()) {
+        std::vector<float> faded = floats(c.get("audio"));
+        std::vector<int> durations;
+        for (int64_t value : ints(c.get("durations"))) durations.push_back(static_cast<int>(value));
+        const auto treated = edge_silence(faded, strings(c.get("phones")), durations, c.get("lead").boolean(), c.get("tail").boolean(),
+                                          c.get("ramp").integer(), 4);
+        expect(treated.first == c.get("lead_samples").integer() && treated.second == c.get("tail_samples").integer() &&
+                   close_to(faded, floats(c.get("expected")), 1e-6),
+               "edge silence on " + label(c.get("phones")));
+    }
+    {
+        std::vector<Json> faded, plain, spoken_targets;
+        const std::vector<float> rap_faded = speak("edges", std::nullopt, 3, nullptr, &faded, "rap");
+        auto plain_engine = open("edges");
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 3;
+        options.style = "rap";
+        options.edge_silence = false;
+        std::vector<float> rap_plain;
+        synthesize_plan_stream(*plain_engine, plan_records(*plain_engine, fixture.get("stream").get("records")), options, [&](const StreamEvent& event) {
+            if (event.type == StreamEvent::kAudio) {
+                rap_plain.insert(rap_plain.end(), event.audio->begin(), event.audio->end());
+                plain.push_back(event.metadata);
+            }
+            return true;
+        });
+        speak("edges", std::nullopt, 3, nullptr, &spoken_targets);
+        const Json& want = fixture.get("edge_stream");
+        bool same = faded.size() == want.size() && rap_faded.size() == rap_plain.size();
+        for (std::size_t i = 0; same && i < faded.size(); ++i) {
+            same = faded[i].get("edge_silence").get("lead_samples").integer(0) == want[i].get("lead_samples").integer(0) &&
+                   faded[i].get("edge_silence").get("tail_samples").integer(0) == want[i].get("tail_samples").integer(0) &&
+                   faded[i].get("edge_silence").is_null() == want[i].is_null();
+        }
+        const int64_t lead = want[0].get("lead_samples").integer(), ramp = 100;
+        bool quiet = same && lead > ramp;
+        for (int64_t i = 0; quiet && i < lead - ramp; ++i) quiet = rap_faded[static_cast<std::size_t>(i)] == 0.0f && rap_plain[static_cast<std::size_t>(i)] != 0.0f;
+        for (std::size_t i = static_cast<std::size_t>(lead); quiet && i + 512 < rap_faded.size(); ++i) quiet = rap_faded[i] == rap_plain[i];
+        auto untouched = [](const std::vector<Json>& targets) {
+            return std::all_of(targets.begin(), targets.end(), [](const Json& t) { return t.get("edge_silence").is_null(); });
+        };
+        expect(same && quiet && untouched(plain) && untouched(spoken_targets), "edge silence on a rap stream: the first and last targets only");
+    }
+
+    // The pitch graph for singing from the score: the pitch each phrase keeps, given noise of all ones, against the Python engine.
+    {
+        auto graphed = open("sung_graph");
+        EngineSongFrontend frontend(*graphed);
+        PlanSettings settings;
+        settings.pad = 0.02;
+        const SongPlan plan = plan_song(parse_bundle_score(fixture.get("sing").get("score").dump(), graphed->singing()), frontend, "scylla", "en_us", settings);
+        bool same = graphed->sings_from_pitch_graph() && plan.phrases.size() == fixture.get("pitch_graph").size();
+        for (std::size_t i = 0; same && i < plan.phrases.size(); ++i) {
+            const PhrasePlan& item = plan.phrases[i];
+            const SungConditioning sung{&item.melody, plan.mode_id, 1.0, std::nullopt};
+            SentenceRequest request;
+            request.voice = "scylla";
+            request.language = "en_us";
+            request.steps = 1;
+            request.sampler = "euler";
+            request.durations = &item.durations;
+            request.sung = &sung;
+            request.noise = [](int64_t frames, float* pitch, float* flow) {
+                std::fill_n(pitch, 2 * frames, 1.0f);
+                std::fill_n(flow, 24 * frames, 1.0f);
+            };
+            const SentenceResult result = graphed->synthesize_sentence(item.sentence, request);
+            const Json& want = fixture.get("pitch_graph")[i];
+            same = result.metadata.get("contour_source").str() == want.get("source").str() && close_to(result.pitch, floats(want.get("pitch")), 2e-6);
+        }
+        expect(same, "the pitch graph gives the contour of a phrase sung from the score");
+        expect(!open("sung")->sings_from_pitch_graph(), "a bundle without the pitch graph sings from the score alone");
+    }
+
+    // Sung phone timing with one syllable per note, against singing.score_durations given the phrase's notes.
+    for (const Json& c : fixture.get("syllable_timing").elements()) {
+        std::vector<ScoreWord> words;
+        for (const Json& w : c.get("words").elements()) {
+            ScoreWord word;
+            word.text = "w";
+            word.start = w[0].num();
+            word.end = w[1].num();
+            words.push_back(word);
+        }
+        std::vector<ScoreNote> notes;
+        for (const Json& n : c.get("notes").elements()) {
+            ScoreNote note;
+            note.label = "n";
+            if (n[0].is_number()) note.midi = static_cast<int>(n[0].integer());
+            note.start = n[1].num();
+            note.end = n[2].num();
+            notes.push_back(note);
+        }
+        std::vector<int> starts;
+        for (int64_t value : ints(c.get("word_starts"))) starts.push_back(static_cast<int>(value));
+        const std::vector<int> got = score_durations(strings(c.get("phones")), starts, words, c.get("total").integer(), c.get("share").num(), 512, 24000, &notes);
+        expect(std::vector<int64_t>(got.begin(), got.end()) == ints(c.get("expected")),
+               "one syllable per note: " + label(c.get("phones")) + " -> " + Json::array_of(got).dump().substr(0, 120));
+    }
+
+    // Singing: the bundle's sung row, one flow call per evaluation, the decoder fed the score's melody.
+    {
+        const Json& c = fixture.get("sing");
+        std::vector<FakeCall> calls;
+        auto singer = open("sung", &calls);
+        singer->set_decoder_noise([](int, uint64_t, bool, int64_t samples, float* out) { std::fill_n(out, samples, 0.0f); });
+        SingRequest request;
+        request.voice = "scylla";
+        request.language = "en_us";
+        request.seed = 5;
+        request.plan.pad = 0.02;
+        Json metadata;
+        const Score score = parse_bundle_score(c.get("score").dump(), singer->singing());
+        const std::vector<float> song = sing(*singer, score, request, &metadata);
+        int64_t flow_calls = 0;
+        std::set<int64_t> modes;
+        bool score_only = true;
+        for (const FakeCall& call : calls) {
+            if (call.name.rfind("vector_estimator", 0) != 0) continue;
+            ++flow_calls;
+            modes.insert(call.mode);
+            score_only = score_only && call.contour_zero && !call.melody_zero;
+        }
+        const std::vector<int64_t> want_modes = ints(c.get("modes"));
+        expect(flow_calls == c.get("flow_calls").integer() && std::vector<int64_t>(modes.begin(), modes.end()) == want_modes && score_only,
+               "a sung phrase: one flow call per evaluation on the sung row, from the score alone");
+        expect(metadata.get("decoder").str() == c.get("decoder").str() && metadata.get("steps").integer() == c.get("steps").integer() &&
+                   metadata.get("guidance").num() == c.get("guidance").num() && static_cast<int64_t>(song.size()) == c.get("samples").integer(),
+               "a sung phrase: settings and length " + metadata.dump().substr(0, 200));
+        // The pitch each phrase's decoder is fed: the score's melody, bridged over rests.
+        SentenceRequest sentence;
+        EngineSongFrontend frontend(*singer);
+        PlanSettings settings;
+        settings.pad = 0.02;
+        const SongPlan plan = plan_song(score, frontend, "scylla", "en_us", settings);
+        bool same = plan.phrases.size() == c.get("blocks").size();
+        for (std::size_t i = 0; same && i < plan.phrases.size(); ++i) {
+            same = close_to(sung_block_f0(singer->sung_pitch(plan.phrases[i].melody, plan.phrases[i].frames)), floats(c.get("blocks")[i]), 2e-6);
+        }
+        expect(same, "a sung phrase: the decoder's pitch is the score's melody");
+        request.guidance = 3.0;
+        std::string error;
+        try {
+            sing(*singer, score, request, &metadata);
+        } catch (const std::invalid_argument& failure) {
+            error = failure.what();
+        }
+        expect(error == c.get("guidance_error").str(), "guidance is refused: '" + error + "'");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <events|durations|context|delivery|sentences|segments|normalizer|unicode|targets|singing|records|v5> <fixtures dir>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <events|durations|context|delivery|sentences|segments|normalizer|unicode|targets|singing|records|v5|v5_2> <fixtures dir>\n", argv[0]);
         return 2;
     }
     const std::string suite = argv[1], dir = argv[2];
@@ -1358,7 +1721,8 @@ int main(int argc, char** argv) {
         {"sentences", {"text.json", sentences_suite}},   {"segments", {"text.json", segments_suite}},
         {"normalizer", {"normalizer.json", normalizer_suite}}, {"unicode", {"unicode.json", unicode_suite}},
         {"targets", {"targets.json", targets_suite}}, {"singing", {"singing.json", singing_suite}},
-        {"records", {"records.json", records_suite}}, {"v5", {"v5.json", v5_suite}}};
+        {"records", {"records.json", records_suite}}, {"v5", {"v5.json", v5_suite}},
+        {"v5_2", {"v5_2.json", v5_2_suite}}};
     auto it = suites.find(suite);
     if (it == suites.end()) {
         std::fprintf(stderr, "unknown suite %s\n", suite.c_str());

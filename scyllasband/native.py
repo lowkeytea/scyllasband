@@ -15,7 +15,7 @@ CUDA) stay on the Python engine unless the native engine is asked for.
 A library is found at SCYLLASBAND_NATIVE_LIB, else in scyllasband/_native/<backend>/ (``python -m scyllasband
 build-native``), else in a checkout's libscyllasband/build/<backend>/. It must be ABI 3.1 or later and built for the
 bundle's backend (litert, apple or onnx); a v5 bundle's speech styles (rap) and its own score styles in ``score_parse`` need
-ABI 3.2.
+ABI 3.2, and turning a bundle's creak rule or edge-silence rule on or off (``creak_rule``, ``edge_silence``) needs ABI 3.3.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from typing import Any, Callable, Iterator, Mapping, Sequence, TextIO
 
 import numpy as np
 
-from .contract import GRAPH_CONTRACTS_V5
+from .contract import GRAPH_CONTRACTS_V5_FAMILY
 from .planner import PlanChunk, SynthesisPlan, records_from_text
 from .runtime import SUPPORTED_SAMPLERS, ScyllasBandRuntime, SynthesisRequest, SynthesisResult, VoiceSpec, _bundle_backend
 from .streaming import StreamingEvent
@@ -189,6 +189,11 @@ class NativeLibrary:
         if self.has_styles:
             self._declare("scyllasband_synthesize_records_style_stream", c.c_int, [c.c_void_p, c.c_void_p, c.c_char_p, EventCallback, c.c_void_p])
             self._declare("scyllasband_score_parse_for", c.c_int, [c.c_void_p, c.c_char_p, c.c_int32, c.POINTER(c.c_void_p)])
+        # ABI 3.3: the switch for a bundle's creak rule.
+        self.has_creak_switch = minor >= 3
+        if self.has_creak_switch:
+            self._declare("scyllasband_set_creak_rule", c.c_int, [c.c_void_p, c.c_int32])
+            self._declare("scyllasband_set_edge_silence", c.c_int, [c.c_void_p, c.c_int32])
         # Test entry points (src/scyllasband_test_api.h), used by the parity harness; not part of the public ABI.
         self.has_test_api = hasattr(lib, "scyllasband_test_set_noise")
         if self.has_test_api:
@@ -568,16 +573,26 @@ class NativeRuntime:
         return _text(name, "style")
 
     def synthesize_stream(self, records: Sequence[Mapping[str, Any]], *, normalize: bool = True, progress: TextIO | None = None,
-                          style: str | None = None, **options: Any) -> Iterator[StreamingEvent]:
+                          style: str | None = None, creak_rule: bool | None = None, edge_silence: bool | None = None,
+                          **options: Any) -> Iterator[StreamingEvent]:
         """The records spoken target by target, as StreamingEvents (plan, chunk_started, audio_chunk, done). ``style``: a
-        speech style of the bundle (:meth:`speech_styles`); the library refuses one the bundle cannot speak."""
+        speech style of the bundle (:meth:`speech_styles`); the library refuses one the bundle cannot speak. ``creak_rule``:
+        and ``edge_silence``: the bundle's creak rule and edge-silence rule on or off for this request (None: the bundle's
+        default); a bundle without the rule ignores it."""
         spoken_in = self._style(style)
+        if (creak_rule is not None or edge_silence is not None) and not self.library.has_creak_switch:
+            raise ValueError(f"{self.library.path} is ABI {self.library.version}, which has no switch for these rules; it needs "
+                             "ABI 3.3 or later (python -m scyllasband build-native) or --engine python")
         request = self._records_request(records, normalize=normalize, **options)
         lib = self.library.lib
-        if spoken_in is None:
-            start = lambda callback: lib.scyllasband_synthesize_records_stream(self.handle, c.byref(request), callback, None)   # noqa: E731
-        else:
-            start = lambda callback: lib.scyllasband_synthesize_records_style_stream(self.handle, c.byref(request), spoken_in, callback, None)   # noqa: E731
+
+        def start(callback) -> int:
+            if self.library.has_creak_switch:   # the runtime keeps the setting: every request states its own
+                lib.scyllasband_set_creak_rule(self.handle, -1 if creak_rule is None else int(bool(creak_rule)))
+                lib.scyllasband_set_edge_silence(self.handle, -1 if edge_silence is None else int(bool(edge_silence)))
+            if spoken_in is None:
+                return lib.scyllasband_synthesize_records_stream(self.handle, c.byref(request), callback, None)
+            return lib.scyllasband_synthesize_records_style_stream(self.handle, c.byref(request), spoken_in, callback, None)
         return self._speech_events(self._events(start, "synthesize"), request, progress)
 
     def _speech_events(self, events: Iterator[NativeEvent], request: RecordsRequest, progress: TextIO | None) -> Iterator[StreamingEvent]:
@@ -616,7 +631,7 @@ class NativeRuntime:
             stream.close()
         audio = np.concatenate(pieces) if pieces else np.zeros(0, np.float32)
         metadata = dict(summary, chunks=chunks, backend=self.backend, engine="native", noise=NOISE["native"])
-        if self.info.get("graph_contract") in GRAPH_CONTRACTS_V5:
+        if self.info.get("graph_contract") in GRAPH_CONTRACTS_V5_FAMILY:
             metadata.update(style="spoken" if options.get("style") is None else str(options["style"]).strip().lower())
         return SynthesisResult(audio=audio, sample_rate=self.sample_rate, metadata=metadata)
 
@@ -626,7 +641,8 @@ class NativeRuntime:
         steps = request.steps or self.default_steps
         sampler = (request.sampler or self.default_sampler).lower()
         result = self.render_records(records, normalize=request.normalize_text, progress=progress, steps=steps, sampler=sampler,
-                                     speed=request.speed, seed=request.seed, temperature=request.temperature, style=request.style)
+                                     speed=request.speed, seed=request.seed, temperature=request.temperature, style=request.style,
+                                     creak_rule=request.creak_rule, edge_silence=request.edge_silence)
         if not result.metadata["chunks"]:
             raise ValueError("Nothing to speak: the text has no words")
         first = result.metadata["chunks"][0]

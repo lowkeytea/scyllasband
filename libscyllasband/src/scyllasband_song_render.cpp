@@ -81,13 +81,16 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
         const uint64_t draw_seed = seed ? *seed : (static_cast<uint64_t>(entropy()) << 32) ^ entropy();
         NoiseFn noise = [&](int64_t frames, float* pitch, float* flow) {
             const std::size_t T = static_cast<std::size_t>(frames);
-            std::fill_n(pitch, 2 * T, 0.0f);   // unused: the score gives the melody
+            // The pitch rows are used only where the bundle samples the contour of a phrase sung from the score.
+            std::fill_n(pitch, 2 * T, 0.0f);
             if (phrase_noise) {
                 std::vector<float> all((2 + D) * T);
                 phrase_noise(item.index, seed.value_or(0), seed.has_value(), frames, all.data());
+                std::copy_n(all.begin(), 2 * T, pitch);
                 std::copy_n(all.begin() + static_cast<std::ptrdiff_t>(2 * T), D * T, flow);
             } else {
                 gaussian_noise(draw_seed, static_cast<int64_t>(D * T), 1.0f, flow);
+                if (engine.sings_from_pitch_graph()) gaussian_noise(draw_seed ^ 0xA0761D6478BD642FULL, static_cast<int64_t>(2 * T), 1.0f, pitch);
             }
         };
         const SungConditioning sung{&item.melody, plan.mode_id, settings.guidance, settings.guidance_until};
@@ -105,6 +108,11 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
         decode.voice = voice;
         decode.language = language;
         decode.decoder = settings.decoder;
+        decode.pitch = result.pitch.empty() ? nullptr : &result.pitch;   // a decoder that takes pitch: the score's melody
+        decode.sung = true;
+        decode.noise_seed = draw_seed;
+        decode.seed = seed;
+        decode.chunk_index = item.index;
         // The lead-in and the closing rest are gated (singing.py gate_phrase): stray breaths and syllables there are not in the score.
         double last_note = 0.0;
         for (const ScoreNote& note : item.phrase.notes) {
@@ -174,10 +182,11 @@ Json singing_info(Engine& engine) {
     out.set("decoders", Json::array_of(engine.available_decoders()));
     if (engine.supports_singing()) {
         EngineSongFrontend frontend(engine);
-        out.set("default_decoder", Json(engine.has_decoder(singing.decoder) || singing.decoder_required ? singing.decoder : std::string("vocos")));
+        out.set("default_decoder", Json(engine.has_decoder(singing.decoder) || singing.decoder_required ? singing.decoder : engine.default_decoder()));
         out.set("sampler", Json(singing.sampler));
         out.set("steps", Json(singing.steps));
         out.set("guidance", Json(singing.guidance));
+        if (!singing.guidance_enabled) out.set("guidance_enabled", Json(false));
         if (singing.guidance_steps != "all") out.set("guidance_steps", Json(singing.guidance_steps));
         if (singing.register_floor) out.set("register_floor", Json(*singing.register_floor));
         Json centers{Json::Object{}};

@@ -1,6 +1,6 @@
 /*
- * Scylla's Band native runtime: text-to-speech for scyllasband_measured_controls_v3 and _v4 bundles, and singing from a
- * melody score on v4 bundles (scyllasband_sing, scyllasband_sing_stream).
+ * Scylla's Band native runtime: text-to-speech for scyllasband_measured_controls_v3, _v4 and _v5 bundles (_v5, _v5_1 and
+ * _v5_2), and singing from a melody score on the bundles that sing (scyllasband_sing, scyllasband_sing_stream).
  *
  * One graph backend is linked into each build: ONNX Runtime (bundle flavor "onnx"), LiteRT ("litert"), or on Apple
  * platforms Core ML and Core AI ("coreml", iOS 18 / macOS 15; "coreai", iOS 27 / macOS 27). scyllasband_backend() names it.
@@ -29,8 +29,9 @@ extern "C" {
 #endif
 
 /* 3.1.0 adds records and singing; every 3.0.0 type and function is unchanged. 3.2.0 adds speech styles
-   (scyllasband_synthesize_records_style_stream) and scyllasband_score_parse_for; every 3.1.0 type and function is unchanged. */
-#define SCYLLASBAND_ABI_VERSION "3.2.0"
+   (scyllasband_synthesize_records_style_stream) and scyllasband_score_parse_for; every 3.1.0 type and function is unchanged.
+   3.3.0 adds scyllasband_set_creak_rule and scyllasband_set_edge_silence; every 3.2.0 type and function is unchanged. */
+#define SCYLLASBAND_ABI_VERSION "3.3.0"
 
 typedef struct ScyllasBandRuntime ScyllasBandRuntime;
 
@@ -122,7 +123,9 @@ SCYLLASBAND_API void scyllasband_runtime_destroy(ScyllasBandRuntime* runtime);
 /* {"backend", "accelerator", "sample_rate", "release_id", "default_voice", "voices": [{"id", "languages", "default_language"}],
    "delivery": {"ranges": {control: [low, high]}, "defaults": {voice: {control: value}}, "units": {control: unit}},
    "graph_contract", "speech_styles": [style] (what scyllasband_synthesize_records_style_stream may speak in; "spoken" on
-   every bundle), "singing": {"supported", "styles", "decoders", "default_decoder", "sampler", "steps", "guidance",
+   every bundle), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
+   scyllasband_set_creak_rule), "edge_silence": {"default": true or false, "styles": [style]} (only on a bundle that declares
+   an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "decoders", "default_decoder", "sampler", "steps", "guidance",
    "voice_midi_center": {voice: MIDI pitch}, "register_band": [below, above] (semitones around the centre the register aims
    for), "max_phrase_seconds", and "guidance_steps" and "register_floor" where the bundle states them}} ("singing" has
    supported = false on spoken-only bundles). Owned by the runtime. */
@@ -187,6 +190,20 @@ SCYLLASBAND_API ScyllasBandStatus scyllasband_synthesize_records_style_stream(Sc
                                                                               const char* style, ScyllasBandEventCallback callback,
                                                                               void* user_data);
 
+/* ABI 3.3.0. A bundle may declare a creak rule (manifest controls.creak_rule; scyllasband_voices_json "creak_rule"): before a
+   spoken target is rendered, the unvoiced stretches its pitch contour puts inside vowels are shortened, which steadies how
+   much creak the voice has from take to take. `enabled`: 1 applies the rule, 0 turns it off, a negative value goes back to
+   the bundle's default (the state of a new runtime). The setting belongs to the runtime and is read by each speech request
+   as it starts. A bundle without the rule ignores it; singing never uses it. */
+SCYLLASBAND_API ScyllasBandStatus scyllasband_set_creak_rule(ScyllasBandRuntime* runtime, int32_t enabled);
+
+/* ABI 3.3.0. A bundle may declare an edge-silence rule (manifest controls.edge_silence; scyllasband_voices_json
+   "edge_silence"): in the styles it names, the audio before the first sounding phone of a request and after its last one is
+   faded to silence (a stream applies it to its first and its last target; never between targets). `enabled`: 1 applies the
+   rule, 0 turns it off, a negative value goes back to the bundle's default. The setting belongs to the runtime and is read by
+   each speech request as it starts. A bundle without the rule ignores it; singing never uses it. */
+SCYLLASBAND_API ScyllasBandStatus scyllasband_set_edge_silence(ScyllasBandRuntime* runtime, int32_t enabled);
+
 /* --- singing (ABI 3.1.0; bundles whose voices_json "singing.supported" is true) ------------------------------------------
 
    A score is JSON: {"text", "bpm", "style", "notes": [[label, note, beats], ...]}; style one of voices_json "singing.styles"
@@ -208,7 +225,8 @@ typedef struct {
     float guidance;            /* classifier-free guidance on the melody and mode when has_guidance is set; 1 turns it off */
     int32_t has_guidance;      /* 0: the bundle's setting (1, off, for v4-20261106) */
     /* NULL or "": the bundle's singing decoder ("bigvgan" where this backend has it, else "vocos"); "bigvgan"; or "vocos", the
-       speech decoder: much faster ("turbo"), with some harmonic artefacts on sustained notes in some voices. */
+       speech decoder: much faster ("turbo"), with some harmonic artefacts on sustained notes in some voices. Any other
+       name must be one of voices_json "singing.decoders". */
     const char* decoder;
 } ScyllasBandSingRequest;
 

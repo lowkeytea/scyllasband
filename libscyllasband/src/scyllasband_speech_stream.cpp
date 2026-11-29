@@ -445,6 +445,9 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
     // Every chain's delivery is checked against the style (rap takes no intensity or pace) before anything is spoken.
     for (const PlanChunk& chunk : plan.chunks) style_delivery(engine, options.style, chunk);
     const int64_t mode = engine.speech_style(options.style).first;  // the style's row, for the duration, pitch and flow graphs
+    const std::string style_name = unicode::encode(unicode::lower(unicode::strip(unicode::decode(options.style))));
+    const bool edges = engine.edge_silence_rule() && engine.edge_silence_rule()->styles.count(style_name.empty() ? "spoken" : style_name) &&
+                       options.edge_silence.value_or(engine.edge_silence_rule()->on_by_default);
     const auto started = std::chrono::steady_clock::now();
     const int chunk_count = static_cast<int>(plan.chunks.size());
     auto send = [&](StreamEvent event) {
@@ -480,6 +483,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
     }
     std::vector<float> tail;  // [D, tail_frames]: the passage's last latents, the next target's prefix and decode context
     int64_t tail_frames = 0;
+    std::vector<float> pitch_tail;    // [tail_frames]: the pitch of the frames in `tail`, for a decoder that takes pitch
     std::vector<float> contour_tail;  // v5: [2, contour_frames], the pitch contour rendered so far in this passage
     int64_t contour_frames = 0;
     const int64_t contour_keep = engine.pitch_prefix_width();
@@ -489,6 +493,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
         const DeliveryTensors delivery = style_delivery(engine, options.style, stream.front(), &resolved);
         if (!stream.continues()) {  // a new voice or language, or a requested pause: nothing carries over
             tail.clear();
+            pitch_tail.clear();
             tail_frames = 0;
             contour_tail.clear();
             contour_frames = 0;
@@ -529,6 +534,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             request.pitch_prefix = &contour_tail;
             request.pitch_prefix_frames = contour_frames;
             request.mode = mode;
+            request.creak_rule = options.creak_rule;
             SentenceResult result = engine.synthesize_sentence(target.sentence, request);
             if (contour_keep > 0 && !result.contour.empty()) {
                 const int64_t joined = contour_frames + result.frames, kept_contour = std::min(joined, contour_keep);
@@ -549,7 +555,22 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             decode.language = chunk.language;
             decode.left = &tail;
             decode.left_frames = tail_frames;
+            decode.pitch = result.pitch.empty() ? nullptr : &result.pitch;
+            decode.left_pitch = &pitch_tail;
+            decode.noise_seed = draw_seed;   // the decoder's noise, where it takes one: a draw of its own from the target's seed
+            decode.seed = seed;
+            decode.chunk_index = chunk.index;
             std::vector<float> audio = engine.decode(result.latents, result.frames, decode);
+            // The edge-silence rule: the request's opening silence is faded on its first target, its closing silence on its last.
+            Json edged;
+            const bool closing = edges && owned.get() == streams.back().get() && stream.at_end(target.end);
+            if (edges && (spoken == 0 || closing)) {
+                const auto [lead_samples, tail_samples] = edge_silence(audio, target.sentence.phones, result.durations, spoken == 0, closing,
+                                                                       engine.edge_silence_rule()->ramp, engine.latent_hop());
+                edged = Json{Json::Object{}};
+                edged.set("lead_samples", Json(lead_samples));
+                edged.set("tail_samples", Json(tail_samples));
+            }
             // pause_ms of silence where the voice, language or delivery changes (a new chain), as streaming.py adds it.
             if (!previous_chain.empty() && previous_chain != chunk.chain_id && options.pause_ms > 0.0) {
                 const std::size_t pause = static_cast<std::size_t>(static_cast<double>(engine.sample_rate()) * options.pause_ms / 1000.0);
@@ -566,6 +587,10 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
                                              : result.latents[d * static_cast<std::size_t>(result.frames) + static_cast<std::size_t>(source - tail_frames)];
                 }
             }
+            if (!result.pitch.empty()) {
+                pitch_tail.insert(pitch_tail.end(), result.pitch.begin(), result.pitch.end());
+                pitch_tail.erase(pitch_tail.begin(), pitch_tail.end() - static_cast<std::ptrdiff_t>(kept));
+            }
             tail = std::move(next_tail);
             tail_frames = kept;
             ++spoken;
@@ -574,6 +599,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             metadata.set("chunk", chunk.to_json());
             for (const auto& [key, value] : result.metadata.items()) metadata.set(key, value);
             metadata.set("seed", seed ? Json(static_cast<int64_t>(*seed)) : Json());
+            if (!edged.is_null()) metadata.set("edge_silence", edged);
             metadata.set("delivery", resolved);
             metadata.set("first_audio_ms", Json(round1(*first_audio_ms)));
             chunk_metadata.push(metadata);

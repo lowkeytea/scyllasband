@@ -152,6 +152,19 @@ runtime's bundle; `scyllasband_score_parse` has no runtime and knows the v4 styl
 | `scyllasband_synthesize_records_style_stream` | `scyllasband_synthesize_records_stream` in a speech style of the bundle. |
 | `scyllasband_score_parse_for` | `scyllasband_score_parse` with the singing styles of the runtime's bundle. |
 
+### The creak rule and edge-silence switches (ABI 3.3)
+
+A bundle may declare a creak rule (`controls.creak_rule` in its manifest; `scyllasband_voices_json` then has
+`"creak_rule": {"default": true}`): before a spoken target is rendered, the unvoiced stretches its pitch contour puts
+inside vowels are shortened. `scyllasband_set_creak_rule(runtime, enabled)` turns it on (1) or off (0) for the speech
+requests that start afterwards, or back to the bundle's default (a negative value). A bundle without the rule ignores
+the setting, and so does singing.
+
+A bundle may also declare an edge-silence rule (`controls.edge_silence`; `"edge_silence"` in the voices JSON): in the
+styles it names, the audio before the first sounding phone of a request and after its last one is faded to silence, on
+the first and the last target of a stream and never between targets. `scyllasband_set_edge_silence(runtime, enabled)`
+switches it the same way.
+
 ### Singing (ABI 3.1)
 
 A v4 bundle (`voices_json` → `"singing": {"supported": true, ...}`) sings a melody score:
@@ -205,8 +218,8 @@ renders the 71 s song in 19 s at 764 MB, against 71 s on its CPU.
 
 `ScyllasBandRecordsRequest` and `ScyllasBandSingRequest` start with `struct_size`; initialize requests with their
 init function so a caller built against another layout gets an error instead of misread fields. Every 3.0.0 type and
-function is unchanged in 3.1 (`scyllasband_abi` checks it), and 3.2 adds two functions and changes no type, so a caller
-built against 3.0 or 3.1 runs on a 3.2 library as it is.
+function is unchanged in 3.1 (`scyllasband_abi` checks it), 3.2 adds two functions and 3.3 two more, and neither changes a
+type, so a caller built against 3.0, 3.1 or 3.2 runs on a 3.3 library as it is.
 
 ## Build
 
@@ -286,6 +299,8 @@ build/litert/scyllasband_speak --bundle ../scyllasband/models/litert --voice gwe
 `--style` speaks the text in one of the bundle's speech styles (`scyllasband_voices_json` `"speech_styles"`), as one record
 through `scyllasband_synthesize_records_style_stream`; a style the bundle cannot speak is refused with the library's error.
 Without `--style` the tool speaks through `scyllasband_synthesize` as before.
+`--no-creak-rule` and `--no-edge-silence` turn off the creak rule and the edge-silence rule of a bundle that declares one
+(`scyllasband_set_creak_rule`, `scyllasband_set_edge_silence`); they have no effect on other bundles.
 
 ## Tests
 

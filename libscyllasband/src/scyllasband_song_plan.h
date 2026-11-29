@@ -44,6 +44,8 @@ public:
     virtual int64_t max_phrase_frames() const = 0;
     virtual bool has_decoder(const std::string& decoder) const = 0;
     virtual std::vector<std::string> available_decoders() const = 0;  // sorted
+    // The decoder a preferred singing decoder the bundle lacks gives way to: the bundle's speech decoder.
+    virtual std::string default_decoder() const { return "vocos"; }
 };
 
 // The delivery modes the bundle sings in (controls.delivery_modes.singing.modes; every non-spoken mode with an id when it
@@ -82,8 +84,13 @@ std::pair<std::vector<std::string>, std::vector<int>> word_layout(const std::vec
 // whichever is more. Its consonants take 1 - vowel_share of that equally (1 to 8 frames each, fewer while the vowels would be
 // left under a frame each) and its vowels the rest; tokens that are only marks take none. The <sil> after a word runs from
 // where its phones ended to the next word's start; the last one to total_frames, and at least 2 frames.
+// `notes` (the phrase's notes; v5_2 bundles): a word sung on several notes is timed one syllable per note where its vowel
+// groups match its notes (a run of vowel phones is a group; while there are fewer groups than notes the longest run of three
+// or more is cut after its first two): each syllable, its consonants and then its vowels, starts where the one before ended
+// and runs to the next note's start (the last to the word's end; closing consonants are timed with the last syllable's), with
+// the same share rule inside it. A word whose syllables do not match its notes keeps the whole-word rule.
 std::vector<int> score_durations(const std::vector<std::string>& phones, const std::vector<int>& word_starts, const std::vector<ScoreWord>& words,
-                                 int64_t total_frames, double vowel_share, int hop, int sample_rate);
+                                 int64_t total_frames, double vowel_share, int hop, int sample_rate, const std::vector<ScoreNote>* notes = nullptr);
 bool is_vowel(const std::string& phone);
 std::vector<int> phone_durations(const std::vector<std::string>& phones, const std::vector<int>& word_starts, const std::vector<ScoreWord>& words,
                                  int64_t total_frames, double vowel_share, int hop, int sample_rate);
@@ -136,7 +143,7 @@ struct SingSettings {
     int steps = 8;
     std::string sampler = "heun", decoder = "vocos";
     double guidance = 1.0;
-    std::string guidance_steps = "all";    // the bundle's: all, or first_half
+    std::string guidance_steps = "all";    // the bundle's: all, first_half or none
     std::optional<double> guidance_until;  // the flow time from which evaluations run unguided (first_half: 0.5)
 };
 

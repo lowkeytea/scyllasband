@@ -27,6 +27,14 @@
 // bundle may carry a second decoder (controls.decoders, e.g. BigVGAN beside Vocos). Speech on a v4 bundle feeds mode 0
 // and is otherwise unchanged; a v3 bundle never sees the mode input.
 //
+// A v5_2 bundle (scyllasband_measured_controls_v5_2) is a v5 bundle whose decoder takes pitch and noise: beside the latents it
+// is fed f0, one value in Hz per 256-sample block, and unit-normal noise, one value per output sample. The engine keeps the
+// pitch of every target per latent frame (SentenceResult::pitch: for speech from the contour the flow was given, after the
+// pitch shift and the soft limit; for a sung target from its contour, else from the score's melody) and turns it into block
+// values when it decodes; frames decoded as left context bring their own pitch. Its flow also takes expanded_contour (zeros
+// for speech), and the bundle may declare a creak rule (controls.creak_rule) that is applied to each spoken contour before
+// the flow sees it.
+//
 // The engine knows nothing about plans, chains, scores or phrases; it is safe to read its configuration (voices,
 // buckets, decoders, singing settings) from any thread once constructed, while graph calls are serialized by the caller.
 #pragma once
@@ -56,7 +64,51 @@ extern const char* const kGraphContract;    // v3: speech
 extern const char* const kGraphContractV4;  // v4: speech and singing
 extern const char* const kGraphContractV5;  // v5: identity vectors, style rows, a pitch-contour prefix and pause marks
 extern const char* const kGraphContractV5_1;  // the same contract under its other name
-bool is_v5_contract(const std::string& contract);
+extern const char* const kGraphContractV5_2;  // v5 with a decoder that takes pitch and noise, and a contour input on the flow
+bool is_v5_contract(const std::string& contract);  // any contract with the v5 tables (v5, v5_1, v5_2)
+
+// Pitch per latent frame [T] (Hz, all positive) -> pitch per 256-sample block [2T]: block m reads the curve at m / 2 - 0.25
+// latent frames, linear in log Hz between the two neighbouring frames, the ends held (controls.decoders.<name>.f0.speech).
+std::vector<float> speech_block_f0(const std::vector<float>& latent_hz);
+// Sung pitch per latent frame [T] (Hz; 0 = unvoiced) -> pitch per block [2T]: block m reads the curve at m / 2 - 0.25 latent
+// frames, in log Hz when both neighbouring frames are voiced, the nearer frame's value when only it is voiced, else 0; then
+// every 0 is bridged linearly in Hz between the voiced blocks on either side, the ends held. A curve with no voiced block
+// stays 0 (controls.decoders.<name>.f0.sung).
+std::vector<float> sung_block_f0(const std::vector<float>& latent_hz);
+
+// A bundle's creak rule (controls.creak_rule). The flow renders creak where a vowel or sonorant frame is flagged unvoiced, and
+// the share of such frames swings from draw to draw. On the frames of phones that hold any of `sonorant_chars` (<tokens>
+// excluded): when the median voiced pitch is at least `min_median_st` semitones over 100 Hz and the share flagged unvoiced is
+// above `target`, each unvoiced stretch keeps only its last part, its length scaled by target / share (fractions carry to the
+// next stretch); the frames in front of it are flagged voiced, at the mean voicing value of the voiced frames. Pitch values
+// and every other frame are untouched.
+struct CreakRule {
+    bool on_by_default = false;
+    double target = 0.1, min_median_st = 7.0;
+    std::u32string sonorant_chars;
+    std::set<int64_t> rows;  // the style rows it applies to (the spoken row)
+};
+struct CreakRecord {
+    bool measured = false, applied = false;  // measured: the target had voiced vowel or sonorant frames
+    double share = 0.0, after = 0.0, median_st = 0.0;
+};
+// A bundle's edge-silence rule (controls.edge_silence): for the styles it names, the audio before a request's first sounding
+// phone and after its last one is faded to silence over `ramp` samples at the speech side.
+struct EdgeSilence {
+    bool on_by_default = false;
+    std::set<std::string> styles;
+    int64_t ramp = 480;
+};
+// The rule on the audio of one target with its phones and their frames: the phones that open it before its first sounding
+// phone (<tokens> and phones of no frames) are its lead, those after its last sounding phone its tail. Where `lead` (`tail`)
+// is asked and longer than the ramp, it is silenced up to the ramp, which rises (falls) linearly. Returns the lead and tail
+// samples treated (0: nothing done).
+std::pair<int64_t, int64_t> edge_silence(std::vector<float>& audio, const std::vector<std::string>& phones, const std::vector<int>& durations,
+                                         bool lead, bool tail, int64_t ramp, int64_t hop);
+
+// Applies the rule to one sampled contour [2, frames] (pitch line, voicing channel; row-major), before any pitch shift.
+CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
+                       const CreakRule& rule, double scale, double center, double voiced_threshold);
 
 struct Voice {
     std::string id;
@@ -79,6 +131,9 @@ struct SentenceResult {
     // [2, frames]: the pitch contour as rendered (soft-limited inside the voice's edges, before any pitch shift; the voicing
     // channel as sampled). Empty for a sung target. A v5 bundle's next target continues from it (SentenceRequest::pitch_prefix).
     std::vector<float> contour;
+    // [frames]: Hz per latent frame for a decoder that takes pitch (0: unvoiced, sung targets only). Empty when the bundle has
+    // no such decoder.
+    std::vector<float> pitch;
 };
 
 // A waveform decoder (controls.decoders): the bucket key naming its graphs and its output length rule
@@ -88,6 +143,7 @@ struct DecoderSpec {
     int samples_per_frame = 512;
     int short_samples = 0;  // samples the output falls short of frames * samples_per_frame
     bool optional = false;  // controls.decoders.<name>.required is false: a bundle may leave its graphs out
+    bool takes_pitch = false;  // its graphs take f0 and noise beside the latents (controls.decoders.<name>.inputs)
     // Windowed decoding (0: off): every decode runs through the one bucket graph of window_frames, decoding window_context
     // frames either side of the frames each call keeps. On LiteRT each bucket graph a process opens keeps its own working
     // memory (BigVGAN: about 2 MB per frame), so one bucket bounds it whatever the phrase lengths. From the manifest's
@@ -103,6 +159,9 @@ struct SungConditioning {
     int64_t mode = 0;
     double guidance = 1.0;
     std::optional<double> guidance_until;
+    // v5_2: the target's pitch contour [frames, 3] in the melody layout, fed to the flow beside the score and the source of the
+    // decoder's pitch; none sings from the score alone (the flow is fed zeros, the decoder the score's melody).
+    const std::vector<float>* contour = nullptr;
 };
 
 // Fills the initial noise of one target: `pitch` [2, frames] for the pitch predictor, `flow` [latent_dim, frames] for the flow
@@ -125,6 +184,9 @@ struct SentenceRequest {
     std::optional<int64_t> mode;
     const std::vector<float>* pitch_prefix = nullptr;  // v5: [2, pitch_prefix_frames] contours rendered so far in this chain
     int64_t pitch_prefix_frames = 0;
+    // Whether the bundle's creak rule is applied to this target's sampled contour (spoken targets of a bundle that declares
+    // one); unset: the bundle's default.
+    std::optional<bool> creak_rule;
 };
 
 // How latents are decoded to a waveform.
@@ -132,8 +194,20 @@ struct DecodeRequest {
     std::string voice, language;
     const std::vector<float>* left = nullptr;  // [latent_dim, left_frames]: preceding latents, up to decode_context of them used
     int64_t left_frames = 0;
-    std::string decoder = "vocos";             // vocos, which every bundle has, or bigvgan where the bundle carries it
+    std::string decoder;                       // a decoder of the bundle (vocos, bigvgan, ...); empty: Engine::default_decoder
+    // For a decoder that takes pitch and noise: the Hz per latent frame of the latents (SentenceResult::pitch) and of `left`;
+    // `sung`: the values follow the sung rule (0 = unvoiced) rather than the speech one.
+    const std::vector<float>* pitch = nullptr;       // [frames]
+    const std::vector<float>* left_pitch = nullptr;  // [left_frames]
+    bool sung = false;
+    // The decoder's noise is drawn from `noise_seed` (unset: fresh). `chunk_index` and `seed` name the draw the way the flow's
+    // noise is named, for the test noise source.
+    std::optional<uint64_t> noise_seed, seed;
+    int chunk_index = 0;
 };
+
+// Test source of a decoder's noise: (chunk index, seed, has seed, samples, out).
+using DecoderNoiseFn = std::function<void(int, uint64_t, bool, int64_t, float*)>;
 
 class Engine {
 public:
@@ -163,6 +237,17 @@ public:
     const std::string& graph_contract() const { return graph_contract_; }
     bool feeds_delivery_mode() const { return feeds_delivery_mode_; }
     bool v5() const { return v5_; }
+    bool v5_2() const { return v5_2_; }
+    // Whether a target sung from the score gets its contour from the bundle's pitch graph (it then draws pitch noise).
+    bool sings_from_pitch_graph() const { return sung_pitch_graphs_; }
+    // The decoder speech uses: vocos where the bundle declares it (every bundle before v5_2), else the decoder behind the
+    // bundle's vocoder graphs.
+    const std::string& default_decoder() const { return default_decoder_; }
+    // The bundle's creak rule (controls.creak_rule), where it declares one.
+    const std::optional<CreakRule>& creak_rule() const { return creak_; }
+    // The bundle's edge-silence rule (controls.edge_silence), where it declares one.
+    const std::optional<EdgeSilence>& edge_silence_rule() const { return edge_silence_; }
+    void set_decoder_noise(DecoderNoiseFn source) { decoder_noise_ = std::move(source); }
     // The spoken row of the style table (0 when the bundle has no table).
     int64_t spoken_mode() const { return spoken_mode_; }
     // The styles speech may ask for: the rows the duration and pitch graphs were trained on (v5); spoken alone before.
@@ -196,6 +281,14 @@ public:
     Json delivery_info() const;
     // Pitch contour [2, frames] -> the flow's melody input [frames, 3] (pitch shifted and soft-limited, voicing, flag).
     std::vector<float> melody(const std::vector<float>& contour, int64_t frames, const std::string& voice, double shift) const;
+    // Pitch contour [2, frames] -> Hz per latent frame for a decoder that takes pitch: the pitch line the flow was given
+    // (shifted, then soft-limited), continuous through unvoiced frames; the voicing channel is not used.
+    std::vector<float> speech_pitch(const std::vector<float>& contour, int64_t frames, const std::string& voice, double shift) const;
+    // A sung contour or score melody [frames, 3] -> Hz per latent frame, 0 where its flag (the third value) is not set.
+    std::vector<float> sung_pitch(const std::vector<float>& contour, int64_t frames) const;
+    // Hz per latent frame for a target sung from the score alone (no contour): the score's own melody [frames, 3]. The one
+    // place that decides the decoder's pitch when the flow is given no contour.
+    std::vector<float> score_pitch(const std::vector<float>& melody, int64_t frames) const { return sung_pitch(melody, frames); }
     std::string release() const;
     std::vector<int64_t> bucket_frames() const;
 
@@ -230,12 +323,22 @@ private:
         // Optional graphs without the prefix tokens, for targets that have no prefix (a chain's first target). Masked
         // prefix keys contribute nothing, so they return what the full graphs return there, for less work.
         std::string vector_estimator_first, vector_flow_first;
+        // v5_2, optional: the pitch graph for singing from the score (controls.delivery_modes.singing.pitch_model).
+        std::string sung_pitch_estimator;
     };
+    // The pitch contour [length, 3] of a target sung from the score, sampled by the bucket's pitch graph from `noise` [2, length]:
+    // (the written note carried through rests plus the sampled offset, where voiced and a note sounds, else 0; voiced; voiced).
+    std::vector<float> score_contour(const Bucket& bucket, const std::vector<float>& melody, const std::vector<int64_t>& expanded_ids,
+                                     const std::vector<int>& durations, int64_t voice_id, const std::vector<uint8_t>& latent_mask, int64_t length,
+                                     const std::vector<float>& noise);
     Graph& graph(const std::string& component);
     GraphOutput run(const std::string& component, const std::vector<TensorView>& inputs);
     const Bucket& bucket(int64_t frames) const;
     void validate() const;
     void validate_v5() const;
+    void validate_v5_2() const;
+    // decode() through a decoder that takes pitch and noise.
+    std::vector<float> decode_pitched(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     void load_decoders();
     void load_decoder_windows(const Json& declared);
     // The smallest bucket of at least `frames` with a graph for `decoder`, and that graph.
@@ -283,7 +386,22 @@ private:
     // v4: delivery modes, singing settings and decoders.
     std::string graph_contract_;
     bool feeds_delivery_mode_ = false;
-    bool v5_ = false;
+    bool v5_ = false, v5_2_ = false;
+    std::string default_decoder_ = "vocos";
+    bool takes_pitch_ = false;  // a decoder of the bundle takes pitch: targets keep theirs
+    // How pitch becomes Hz (controls.decoders.<name>.f0): speech 100 * 2^((c0 * scale + center) / 12), sung
+    // 440 * 2^((c0 * scale + center - 69) / 12).
+    double f0_speech_hz_ = 100.0, f0_speech_scale_ = 6.0, f0_speech_center_ = 10.0;
+    double f0_sung_hz_ = 440.0, f0_sung_scale_ = 24.0, f0_sung_center_ = 60.0;
+    std::optional<CreakRule> creak_;
+    std::optional<EdgeSilence> edge_silence_;
+    bool sung_pitch_graphs_ = false;
+    int sung_pitch_steps_ = 8;
+    bool sung_pitch_heun_ = true;
+    // v5_2: {duration and pitch row: flow row} of the speech styles, where the bundle numbers a style apart on the flow graph
+    // (controls.delivery_modes.flow_ids).
+    std::map<int64_t, int64_t> flow_rows_;
+    DecoderNoiseFn decoder_noise_;
     int64_t spoken_mode_ = 0;
     std::vector<std::string> speech_styles_ = {"spoken"};
     std::set<std::string> uncontrolled_styles_;  // speech styles trained with the intensity and pace slots absent

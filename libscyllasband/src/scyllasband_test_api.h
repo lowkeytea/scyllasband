@@ -28,10 +28,14 @@ SCYLLASBAND_API int32_t scyllasband_test_phonemize(ScyllasBandRuntime* runtime, 
  * "delivery", "steps", "sampler", "speed", "durations" (optional: skip the duration graph); for a sung target (v4) also
  * "melody" ([frames * 3] row-major: replaces the pitch predictor), "delivery_mode", "guidance", "guidance_until" and "decoder"
  * (vocos | bigvgan); for a spoken target of a v5 bundle also "style" (its style row), "controlled" (false: intensity and pace
- * unset, as for rap), "sentence_starts", "min_pauses" and "pitch_prefix" ([2 * n] row-major: the contours rendered so far)}.
+ * unset, as for rap), "sentence_starts", "min_pauses" and "pitch_prefix" ([2 * n] row-major: the contours rendered so far);
+ * on a v5_2 bundle also "creak_rule" (true or false; unset: the bundle's default), for a sung target "contour" ([frames * 3]: its
+ * pitch contour beside the score), "prefix_pitch" ([prefix_frames] Hz: the pitch of the prefix frames, for the decoder),
+ * and "chunk_index" and "seed", which name the decoder's noise draw}.
  * noise: [2 + latent_dim, noise_frames] row-major (the pitch predictor's two rows, then the flow's); noise_frames must equal the sentence's latent frames. NULL noise only
  * predicts durations. prefix: [latent_dim, prefix_frames] previously spoken latents (flow prefix and decode context).
- * out_json: {"durations", "latent_frames", "bucket", "contour" ([2 * frames]: the rendered pitch contour), ...}; out_latents
+ * out_json: {"durations", "latent_frames", "bucket", "contour" ([2 * frames]: the rendered pitch contour), "pitch" ([frames] Hz,
+ * where the decoder takes pitch), ...}; out_latents
  * [latent_dim, frames]; out_audio samples.
  */
 SCYLLASBAND_API int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime* runtime, const char* request_json, const float* noise,
@@ -40,7 +44,8 @@ SCYLLASBAND_API int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime*
                                                              int64_t* out_sample_count);
 
 /* Replaces the flow noise of every later synthesis on `runtime`: (chunk index, seed, has seed, latent dim, frames,
-   out [latent_dim, frames], user data). NULL restores the built-in generator. */
+   out [latent_dim, frames], user data). NULL restores the built-in generator. A decoder that takes noise draws from the same
+   source: called once more per target with latent dim 1 and the decode's sample count as frames. */
 typedef void (*ScyllasBandTestNoise)(int32_t chunk_index, uint64_t seed, int32_t has_seed, int32_t latent_dim, int64_t frames, float* out,
                                      void* user_data);
 SCYLLASBAND_API void scyllasband_test_set_noise(ScyllasBandRuntime* runtime, ScyllasBandTestNoise noise, void* user_data);
