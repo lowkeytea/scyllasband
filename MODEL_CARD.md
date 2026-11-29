@@ -84,6 +84,8 @@ The `melodies/` folder holds twenty example scores: four whole songs (two pop, t
 
 0 is each voice's own delivery. Intensity and pace are measured in each voice's own range, in standard deviations around its average, so the same value is a comparable change for every voice and language. An angry line sounds angrier at higher intensity and more restrained at lower intensity; intensity changes how much of the emotion comes through, not which emotion it is. Requests outside the range are clamped into it, and unspecified controls take the voice's default (`controls.delivery.defaults`; 0 for every voice in this release).
 
+Intensity and pace work best on text of about ten words or more. On shorter lines, such as a single word or a brief exclamation, they have less room to act and the result is less predictable; leaving them at 0 is recommended there.
+
 How the runtime applies them:
 
 - The duration and flow graphs take intensity and pace as value / 5 in delivery slots 0 and 1, with presence bits; the other slots are always absent.

@@ -69,6 +69,8 @@ python -m scyllasband speak --voice ink --language en_gb --intensity -1 --pace -
 python -m scyllasband speak --voice gwen --delivery intensity=1,pace=0.5,pitch=1 -o bright.wav "Good morning, everyone!"
 ```
 
+Intensity and pace work best on text of about ten words or more. On shorter lines, such as a single word or a brief exclamation, they have less room to act and the result is less predictable; leaving them at 0 is recommended there.
+
 Unspecified controls take the voice's default. A passage of only a word or two, such as a lone "Yes.", is spoken with the voice's own intensity and pace, as the model was trained; its pitch shift still applies.
 
 ## CLI
