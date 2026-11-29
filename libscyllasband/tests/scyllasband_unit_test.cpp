@@ -1662,6 +1662,24 @@ void v5_2_suite(const Json& fixture) {
                "the sung rules the bundle declares");
     }
 
+    // The consonant fit and the beat shift against singing.consonant_fit and singing.beat_shift.
+    {
+        SingingControls controls;
+        for (const auto& [name, members] : fixture.get("fits").get("classes").items()) controls.consonant_classes.emplace_back(name, strings(members));
+        for (const auto& [name, lengths] : fixture.get("fits").get("targets").items()) {
+            controls.consonant_targets[name] = {static_cast<int>(lengths[0].integer()), static_cast<int>(lengths[1].integer()), static_cast<int>(lengths[2].integer())};
+        }
+        for (const Json& c : fixture.get("fits").get("cases").elements()) {
+            std::vector<int> durations, starts;
+            for (int64_t value : ints(c.get("durations"))) durations.push_back(static_cast<int>(value));
+            for (int64_t value : ints(c.get("word_starts"))) starts.push_back(static_cast<int>(value));
+            const std::vector<int> fitted = consonant_fit(strings(c.get("phones")), durations, starts, controls);
+            const std::vector<int> shifted = beat_shift(strings(c.get("phones")), fitted, 3);
+            expect(std::vector<int64_t>(fitted.begin(), fitted.end()) == ints(c.get("fitted")) && std::vector<int64_t>(shifted.begin(), shifted.end()) == ints(c.get("shifted")),
+                   "consonant fit and beat shift on " + label(c.get("phones")));
+        }
+    }
+
     // Sung phone timing with one syllable per note, against singing.score_durations given the phrase's notes.
     for (const Json& c : fixture.get("syllable_timing").elements()) {
         std::vector<ScoreWord> words;

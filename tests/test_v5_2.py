@@ -15,7 +15,7 @@ from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_
 from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
-from scyllasband.singing import (Note, Word, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
+from scyllasband.singing import (Note, Word, beat_shift, consonant_class, consonant_fit, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
                                  singing_styles, sung_rules)
 from scyllasband.streaming import StreamOptions, synthesize_plan_stream
 from test_runtime import _FakeGraphs
@@ -33,7 +33,10 @@ DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="st
                                    phrase_room=dict(to_next_phrase=True, last_phrase_seconds=0.45),
                                    phrase_fade=dict(fade_seconds=0.03, silent_tail_seconds=0.01),
                                    gap_marks=dict(token="<nonverbal>", min_frames=15, after_first_word=True),
-                                   diction=dict(substitute={"ɾ": "t"})))
+                                   diction=dict(substitute={"ɾ": "t"}),
+                                   consonant_fit=dict(classes=dict(stop=["b", "t"], fricative=["h"], liquid=["l", "w"]),
+                                                      targets=dict(stop=[4, 3, 3], fricative=[5, 4, 4], liquid=[4, 4, 5])),
+                                   beat_shift=dict(vowel_donor_margin_frames=3)))
 DECODERS = dict(pulse=dict(component="vocoder", default=True, inputs=list(VOCODER_INPUTS_V5_2), samples_per_frame=HOP,
                            output_samples="latent_frames * 512",
                            f0=dict(speech=dict(reference_hz=100.0, scale=6.0, center=10.0),
@@ -144,6 +147,7 @@ class BlockPitchTest(unittest.TestCase):
         np.testing.assert_allclose(blocks[10:], [100.0, 100.0], rtol=1e-5)
         # Ends are held, and a curve with nothing voiced stays zero.
         np.testing.assert_allclose(sung_block_f0(np.asarray([0.0, 300.0, 0.0], np.float32)), [300.0] * 6, rtol=1e-6)
+        np.testing.assert_allclose(sung_block_f0(np.asarray([200.0, 400.0], np.float32)), [200.0, 200.0 * 2 ** 0.25, 200.0 * 2 ** 0.75, 400.0], rtol=1e-5)
         self.assertFalse(sung_block_f0(np.zeros(4, np.float32)).any())
 
     def test_the_engine_gives_pitch_per_latent_frame(self):
@@ -458,12 +462,47 @@ class SingingV52Test(unittest.TestCase):
 
         # A bundle of the same contract that declares none of the rules plans its phrases as earlier bundles do.
         def undeclared(manifest):
-            for key in ("timing", "phrase_room", "phrase_fade", "gap_marks", "diction"):
+            for key in ("timing", "phrase_room", "phrase_fade", "gap_marks", "diction", "consonant_fit", "beat_shift"):
                 del manifest["controls"]["delivery_modes"]["singing"][key]
         bare = _engine(mutate=undeclared)
         self.assertEqual(sung_rules(bare), {})
         for mine, theirs in zip(plan_song(SCORE, bare, "scylla", "en_us", pad=PAD).phrases, old.phrases):
             self.assertEqual((mine.sentence.phones, mine.durations, mine.phrase.end), (theirs.sentence.phones, theirs.durations, theirs.phrase.end))
+
+    def test_consonants_fit_their_class_and_lead_into_the_note(self):
+        classes = dict(affricate=["tʃ"], stop=["t", "b"], liquid=["l"])
+        targets = dict(affricate=[5, 5, 5], stop=[4, 3, 3], liquid=[4, 4, 5])
+        self.assertEqual([consonant_class(p, classes) for p in ("tʃ", "t", "ˈ", "l", "s", "a")], ["affricate", "stop", None, "liquid", None, None])
+        phones = ["<sil>", "b", "a", "l", "o", "t", "<sil>", "s", "b", "<sil>", "tʃ", "a", "<sil>"]
+        durations = [10, 6, 5, 7, 5, 9, 4, 6, 6, 3, 8, 4, 20]
+        fitted = consonant_fit(phones, durations, [7, 10], classes, targets)
+        # "balot": b 6 -> 4 (first), l 7 -> 4 (inside), t 9 -> 3 (last; no vowel follows, so the last vowel takes it). "sb" has no
+        # vowel and stays. "tʃa": the affricate 8 -> 5.
+        self.assertEqual(fitted, [10, 4, 7, 4, 14, 3, 4, 6, 6, 3, 5, 7, 20])
+        self.assertEqual(sum(fitted), sum(durations))
+        self.assertEqual(consonant_fit(phones, [10, 2, 5, 2, 5, 2, 4, 6, 6, 3, 2, 4, 20], [7, 10], classes, targets),
+                         [10, 2, 5, 2, 5, 2, 4, 6, 6, 3, 2, 4, 20])                                 # nothing is lengthened
+        # The beat shift: "b" (4) comes out of the leading silence; "l" (4) out of the vowel before it, which keeps 3; the closing
+        # "t" and "sb" lead into no vowel of their own... the run "t <sil>" ends at the silence; "tʃ" (5) is longer than the
+        # silence before it (3) and stays.
+        shifted = beat_shift(phones, fitted, 3)
+        self.assertEqual((shifted[0], shifted[1], shifted[2], shifted[3], shifted[4]), (6, 4, 7, 4, 18))
+        self.assertEqual((shifted[5:], sum(shifted)), ([3, 4, 6, 6, 3, 5, 7, 20], sum(durations)))
+        self.assertEqual(beat_shift(["<sil>", "a", "b", "o", "<sil>"], [5, 4, 2, 6, 5], 3), [5, 4, 2, 6, 5])   # the vowel would keep too little
+        self.assertEqual(beat_shift(["<sil>", "a", "b", "o", "<sil>"], [5, 5, 2, 6, 5], 3), [5, 3, 2, 8, 5])
+        # In a plan: fit, then shift, then the marks, on a bundle that declares them; the phrase's length does not change.
+        def without(manifest):
+            for key in ("consonant_fit", "beat_shift"):
+                del manifest["controls"]["delivery_modes"]["singing"][key]
+        both, neither = (plan_song(SCORE, engine, "scylla", "en_us", pad=PAD) for engine in (_engine(), _engine(mutate=without)))
+        rules = sung_rules(_engine())
+        for mine, plain in zip(both.phrases, neither.phrases):
+            bare = [(p, d) for p, d in zip(plain.sentence.phones, plain.durations) if p != "<nonverbal>"]
+            starts = [i + 1 for i, (p, _) in enumerate(bare[:-1]) if p == "<sil>" and i]
+            want = beat_shift([p for p, _ in bare], consonant_fit([p for p, _ in bare], [d for _, d in bare], starts, **rules["fit"]), rules["beat"])
+            self.assertEqual([d for p, d in zip(mine.sentence.phones, mine.durations) if p != "<nonverbal>"], want)
+            self.assertEqual(mine.frames, plain.frames)
+        self.assertNotEqual([p.durations for p in both.phrases], [p.durations for p in neither.phrases])
 
     def test_a_phrase_is_one_flow_call_per_evaluation_from_the_score_alone(self):
         engine = _engine()

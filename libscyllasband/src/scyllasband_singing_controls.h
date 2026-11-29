@@ -1,6 +1,7 @@
 // What a v4 or v5 bundle says about singing (controls.delivery_modes), read once by the engine and used by the song planner.
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -39,6 +40,14 @@ struct SingingControls {
     std::string rest_mark;              // gap_marks.token; empty: no marks
     int sounded_rest_frames = 1;
     bool mark_after_first_word = true;
+    // consonant_fit {classes: {class: [phones]}, targets: {class: [initial, medial, final]}}: consonants longer than their
+    // class's length give the rest to a vowel of the word. beat_shift {vowel_donor_margin_frames}: the consonants leading
+    // into a vowel start early, so the vowel starts where they did.
+    bool consonant_fit = false;
+    std::vector<std::pair<std::string, std::vector<std::string>>> consonant_classes;
+    std::map<std::string, std::array<int, 3>> consonant_targets;
+    bool beat_shift = false;
+    int beat_margin = 0;
     // Sung diction: phones sung in place of others, one for one, in sung lines only.
     std::vector<std::pair<std::string, std::string>> diction;
     bool guidance_enabled = true;        // false (singing.guidance_enabled): the bundle sings without guidance, one flow call a step

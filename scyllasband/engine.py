@@ -97,7 +97,7 @@ def sung_block_f0(latent_hz: np.ndarray) -> np.ndarray:
     if not c.size:
         return np.zeros(0, np.float32)
     voiced = c > 1.0
-    x = np.arange(2 * c.size) / 2 - 0.25
+    x = np.maximum(np.arange(2 * c.size) / 2 - 0.25, 0.0)   # the first block holds the first frame
     a = np.clip(np.floor(x).astype(int), 0, c.size - 1)
     b = np.clip(a + 1, 0, c.size - 1)
     w = np.clip(x - np.floor(x), 0, 1)

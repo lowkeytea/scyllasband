@@ -86,6 +86,15 @@ std::pair<std::vector<std::string>, std::vector<int>> word_layout(const std::vec
 // whichever is more. Its consonants take 1 - vowel_share of that equally (1 to 8 frames each, fewer while the vowels would be
 // left under a frame each) and its vowels the rest; tokens that are only marks take none. The <sil> after a word runs from
 // where its phones ended to the next word's start; the last one to total_frames, and at least 2 frames.
+// Durations with over-long consonants cut to their class's length (singing.py consonant_fit): `targets[class]` is the frames
+// as the word's first sounding phone, inside it, and as its last; the frames cut go to the first vowel after the consonant in
+// its word, or to the word's last vowel. `phones` in the layout of word_layout.
+std::vector<int> consonant_fit(const std::vector<std::string>& phones, const std::vector<int>& durations, const std::vector<int>& word_starts,
+                               const SingingControls& controls);
+// Durations with every run of consonants that leads into a vowel moved earlier by its own length (singing.py beat_shift): the
+// frames come from the silence before it, or from a vowel that keeps at least `margin` frames, and go to the vowel after it.
+std::vector<int> beat_shift(const std::vector<std::string>& phones, const std::vector<int>& durations, int margin);
+
 // `notes` (the phrase's notes; v5_2 bundles): a word sung on several notes is timed one syllable per note where its vowel
 // groups match its notes (a run of vowel phones is a group; while there are fewer groups than notes the longest run of three
 // or more is cut after its first two): each syllable, its consonants and then its vowels, starts where the one before ended

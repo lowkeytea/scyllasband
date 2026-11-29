@@ -45,7 +45,7 @@ std::vector<float> sung_block_f0(const std::vector<float>& latent_hz) {
     auto log_of = [&](int64_t t) { return static_cast<double>(std::log(std::max(latent_hz[static_cast<std::size_t>(t)], 1.0f))); };
     bool any = false, all = true;
     for (int64_t m = 0; m < 2 * T; ++m) {
-        const double x = static_cast<double>(m) / 2.0 - 0.25, base = std::floor(x);
+        const double x = std::max(static_cast<double>(m) / 2.0 - 0.25, 0.0), base = std::floor(x);   // the first block holds the first frame
         const int64_t a = std::clamp<int64_t>(static_cast<int64_t>(base), 0, T - 1), b = std::min<int64_t>(a + 1, T - 1);
         const double w = std::clamp(x - base, 0.0, 1.0);
         const int64_t near = w < 0.5 ? a : b;
@@ -308,6 +308,27 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
                 singing_.mark_after_first_word = marks.get("after_first_word").boolean(true);
             }
             for (const auto& [from, to] : singing.get("diction").get("substitute").items()) singing_.diction.emplace_back(from, to.str());
+            const Json& fit = singing.get("consonant_fit");
+            if (fit.is_object()) {
+                singing_.consonant_fit = true;
+                for (const auto& [name, phones] : fit.get("classes").items()) {
+                    std::vector<std::string> members;
+                    for (const Json& phone : phones.elements()) members.push_back(phone.str());
+                    singing_.consonant_classes.emplace_back(name, std::move(members));
+                }
+                for (const auto& [name, lengths] : fit.get("targets").items()) {
+                    if (lengths.size() != 3 || fit.get("classes").get(name).is_null()) {
+                        throw std::invalid_argument("This bundle's consonant fit must give [initial, medial, final] frames for classes it lists");
+                    }
+                    singing_.consonant_targets[name] = {static_cast<int>(lengths.elements()[0].integer()), static_cast<int>(lengths.elements()[1].integer()),
+                                                        static_cast<int>(lengths.elements()[2].integer())};
+                }
+            }
+            const Json& beat = singing.get("beat_shift");
+            if (beat.is_object()) {
+                singing_.beat_shift = true;
+                singing_.beat_margin = static_cast<int>(beat.get("vowel_donor_margin_frames").integer(0));
+            }
         }
     }
     auto spoken = singing_.mode_ids.find("spoken");

@@ -895,13 +895,26 @@ def v5_2_cases(rng: random.Random) -> dict:
     stated_plan = [dict(phones=list(item.sentence.phones), durations=list(item.durations), word_starts=list(item.sentence.word_starts), end=item.phrase.end)
                    for item in singing.plan_song(fakes.SCORE, stated, "scylla", "en_us", pad=fakes.PAD).phrases]
     stated_song = singing.sing(stated, fakes.SCORE, "scylla", "en_us", seed=5, pad=fakes.PAD)
+    # The consonant fit and the beat shift on random phrases, against the Python functions.
+    fit_classes = dict(affricate=["ab"], stop=["b", "t"], fricative=["h", "s"], liquid=["l", "w"])
+    fit_targets = dict(affricate=[5, 5, 5], stop=[4, 3, 3], fricative=[5, 4, 4], liquid=[4, 4, 5])
+    fits = []
+    for _ in range(200):
+        phones, starts = ["<sil>"], []
+        for w in range(rng.randint(1, 4)):
+            if w:
+                starts.append(len(phones))
+            phones += [rng.choice(["a", "o", "ə", "b", "t", "h", "s", "l", "w", "d", "ˈ"]) for _ in range(rng.randint(1, 6))] + ["<sil>"]
+        durations = [0 if p == "ˈ" else rng.randint(0, 12) for p in phones]
+        fitted = singing.consonant_fit(phones, durations, starts, fit_classes, fit_targets)
+        fits.append(dict(phones=phones, durations=durations, word_starts=starts, fitted=fitted, shifted=singing.beat_shift(phones, fitted, 3)))
     rap_row, _ = engine.speech_style("rap")
     stream_records = records_from_text("wow wow wow. bob wow.", voice="scylla", language=None)
     plan = plan_records(stream_records, resolve_language=lambda voice, language: "en_us", nonverbal_spellings=True)
     stream_frames = [event.metadata["latent_frames"] for event in synthesize_plan_stream(engine, plan, StreamOptions(steps=1, seed=3))
                      if event.type == "audio_chunk"]
     return dict(blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
-                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, syllable_timing=syllable_timing, pitch_graph=pitch_graph, stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
+                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
                 stream=dict(records=stream_records, frames=stream_frames))
 
 

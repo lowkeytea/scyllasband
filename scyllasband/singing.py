@@ -38,7 +38,8 @@ score (``controls.delivery_modes.singing.pitch_model``) samples the contour, whi
 decoder its pitch; a bundle without that graph sings from the score alone, and the decoder's pitch is then the score's
 own melody: each note's pitch on the frames where the note sounds, bridged in a straight line across rests and words
 sung without pitch. A bundle may also declare how its sung phrases are planned (:func:`sung_rules`): one syllable per
-note, room at the end of each phrase, a fade in place of the release gate, marks on long rests, and sung diction.
+note, room at the end of each phrase, a fade in place of the release gate, marks on long rests, sung diction, class
+lengths for consonants, and consonants placed ahead of the note.
 """
 
 from __future__ import annotations
@@ -614,15 +615,28 @@ def sung_rules(engine: Engine) -> dict[str, Any]:
     - ``phrase_fade`` {fade_seconds, silent_tail_seconds}: a phrase keeps its whole length and only fades at its end;
     - ``gap_marks`` {token, min_frames, after_first_word}: silences of at least that many frames carry the token
       (:func:`mark_sounded_rests`);
-    - ``diction.substitute`` {phone: phone}: phones sung in place of others, one for one, in sung lines only.
+    - ``diction.substitute`` {phone: phone}: phones sung in place of others, one for one, in sung lines only;
+    - ``consonant_fit`` {classes: {class: [phones]}, targets: {class: [initial, medial, final]}}: consonants longer than
+      their class's length give the rest to a vowel of the word (:func:`consonant_fit`);
+    - ``beat_shift`` {vowel_donor_margin_frames}: the consonants leading into a vowel start early, so the vowel starts
+      where they did (:func:`beat_shift`).
+
+    The phrase is timed (with the diction applied), then the consonant fit, then the beat shift, then the gap marks.
 
     Returns {syllables, room, to_next, last_seconds, fade (None: the lead-in and release gate of earlier bundles), tail,
-    mark ("" for none), mark_frames, mark_after_first, diction}; empty for a bundle that declares none of them."""
+    mark ("" for none), mark_frames, mark_after_first, diction, fit (None, or {classes, targets}), beat (None, or the
+    frames a vowel that gives up time must keep)}; empty for a bundle that declares none of them."""
     singing = engine.singing
-    timing, room, fade, marks, diction = (singing.get(key) if isinstance(singing.get(key), Mapping) else None
-                                          for key in ("timing", "phrase_room", "phrase_fade", "gap_marks", "diction"))
-    if not engine.v5 or all(block is None for block in (timing, room, fade, marks, diction)):
+    timing, room, fade, marks, diction, fit, beat = (singing.get(key) if isinstance(singing.get(key), Mapping) else None for key in (
+        "timing", "phrase_room", "phrase_fade", "gap_marks", "diction", "consonant_fit", "beat_shift"))
+    if not engine.v5 or all(block is None for block in (timing, room, fade, marks, diction, fit, beat)):
         return {}
+    if fit is not None:
+        classes = {str(name): [str(phone) for phone in phones] for name, phones in (fit.get("classes") or {}).items()}
+        targets = {str(name): [int(frames) for frames in lengths] for name, lengths in (fit.get("targets") or {}).items()}
+        if any(len(lengths) != 3 for lengths in targets.values()) or set(targets) - set(classes):
+            raise ValueError("This bundle's consonant fit must give [initial, medial, final] frames for classes it lists")
+        fit = dict(classes=classes, targets=targets)
     table = {} if diction is None else {str(k): str(v) for k, v in (diction.get("substitute") or {}).items()}
     missing = sorted(phone for phone in table.values() if phone not in engine.phone_to_id)
     if missing:
@@ -632,7 +646,73 @@ def sung_rules(engine: Engine) -> dict[str, Any]:
                 fade=None if fade is None else float(fade.get("fade_seconds", GATE_RAMP)),
                 tail=0.0 if fade is None else float(fade.get("silent_tail_seconds", 0.0)),
                 mark="" if marks is None else str(marks.get("token") or ""), mark_frames=int(marks.get("min_frames", 1)) if marks else 0,
-                mark_after_first=bool(marks.get("after_first_word", True)) if marks else True, diction=table)
+                mark_after_first=bool(marks.get("after_first_word", True)) if marks else True, diction=table, fit=fit,
+                beat=None if beat is None else int(beat.get("vowel_donor_margin_frames", 0)))
+
+
+def consonant_class(phone: str, classes: Mapping[str, Sequence[str]]) -> str | None:
+    """The class of a consonant: the class that lists the phone without its marks, else the one that lists its first
+    character (so an affricate listed whole is not taken for the stop it starts with); None when no class has it."""
+    core = _sounding(phone)
+    for name, phones in classes.items():
+        if core in phones:
+            return name
+    return next((name for name, phones in classes.items() if core[:1] in phones), None)
+
+
+def consonant_fit(phones: Sequence[str], durations: Sequence[int], word_starts: Sequence[int], classes: Mapping[str, Sequence[str]],
+                  targets: Mapping[str, Sequence[int]]) -> list[int]:
+    """Durations with over-long consonants cut to their class's length (``targets[class]``: frames as the word's first
+    sounding phone, inside it, as its last). The frames cut go to the first vowel after the consonant in its word, or to
+    the word's last vowel when none follows. Words without a vowel and consonants of no class stay as they are, and no
+    consonant is lengthened; a word's span does not change. ``phones`` in the layout of :func:`word_layout`."""
+    out = [int(frames) for frames in durations]
+    first = next((i for i, p in enumerate(phones) if p != SILENCE), len(phones))
+    starts = [first, *word_starts, len(phones)]
+    for g0, g1 in zip(starts[:-1], starts[1:]):
+        sounding = [i for i in range(g0, g1) if phones[i] != SILENCE and not phones[i].startswith("<") and _sounding(phones[i])]
+        vowels = [k for k, i in enumerate(sounding) if _sounding(phones[i])[0] in VOWELS_V5]
+        if not vowels:
+            continue
+        for k, i in enumerate(sounding):
+            name = None if k in vowels else consonant_class(phones[i], classes)
+            if name is None or name not in targets:
+                continue
+            want = targets[name][0 if k == 0 else 2 if k == len(sounding) - 1 else 1]
+            if out[i] > want:
+                later = [v for v in vowels if v > k]
+                out[sounding[later[0] if later else vowels[-1]]] += out[i] - want
+                out[i] = want
+    return out
+
+
+def beat_shift(phones: Sequence[str], durations: Sequence[int], margin: int) -> list[int]:
+    """Durations with every run of consonants that leads into a vowel moved earlier by its own length, so the vowel starts
+    where the consonants did and still ends where it did. A run is consecutive sounding consonants (marks of no frames
+    among them) that has frames and is followed at once by a vowel. Its frames come from the phone before it, past tokens
+    of no frames and the closing consonants of the word before: a ``<sil>`` at least as long as the run, or a vowel that
+    keeps at least ``margin`` frames; otherwise the run stays. The phrase's length does not change."""
+    out = [int(frames) for frames in durations]
+    count = len(phones)
+    sounding = lambda p: bool(_sounding(p)) and not p.startswith("<")   # noqa: E731
+    vowel = lambda p: sounding(p) and _sounding(p)[0] in VOWELS_V5      # noqa: E731
+    i = 0
+    while i < count:
+        if not (sounding(phones[i]) and not vowel(phones[i]) and out[i] > 0):
+            i += 1
+            continue
+        j = i
+        while j < count and ((not sounding(phones[j]) and not phones[j].startswith("<")) or (sounding(phones[j]) and not vowel(phones[j]))):
+            j += 1
+        if j < count and vowel(phones[j]):
+            length, k = sum(out[i:j]), i - 1
+            while k >= 0 and (out[k] == 0 or (sounding(phones[k]) and not vowel(phones[k]))):
+                k -= 1
+            if k >= 0 and ((phones[k] == SILENCE and out[k] >= length) or (vowel(phones[k]) and out[k] >= length + margin)):
+                out[k] -= length
+                out[j] += length
+        i = max(j, i + 1)
+    return out
 
 
 def mark_sounded_rests(phones: Sequence[str], durations: Sequence[int], word_starts: Sequence[int], mark: str,
@@ -807,6 +887,10 @@ def plan_song(score: Score | Mapping[str, Any], engine: Engine, voice: str, lang
             phones, starts = word_layout(groups)
             durations = score_durations(phones, starts, phrase.words, total, share, hop=hop, sample_rate=sample_rate,
                                         notes=phrase.notes if rules and rules["syllables"] else None)
+            if rules and rules["fit"] is not None:
+                durations = consonant_fit(phones, durations, starts, rules["fit"]["classes"], rules["fit"]["targets"])
+            if rules and rules["beat"] is not None:
+                durations = beat_shift(phones, durations, rules["beat"])
             if rules and rules["mark"]:
                 if rules["mark"] not in engine.phone_to_id:
                     raise ValueError(f"This bundle's gap mark {rules['mark']!r} is not in its phone vocabulary")

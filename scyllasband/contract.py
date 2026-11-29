@@ -28,8 +28,8 @@ Four graph contracts are accepted:
     sounding phone and after its last one is faded to silence; a request can turn it on or off;
   - under ``controls.delivery_modes.singing``: ``guidance_enabled`` (false: no guidance), ``pitch_model`` (a pitch graph
     per bucket that samples the contour of a phrase sung from the score; its inputs, sampler and packing), and the
-    planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks`` and ``diction``
-    (:func:`scyllasband.singing.sung_rules`).
+    planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks``, ``diction``, ``consonant_fit`` and
+    ``beat_shift`` (:func:`scyllasband.singing.sung_rules`).
 
 ``CONTRACT_VERSION`` stays ``1.0.0``: it names the manifest layout (assets, components, buckets, controls), which v4 bundles
 keep; what changed is the graph contract, which the manifest declares separately and the runtime reads per bundle. A v3
