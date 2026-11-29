@@ -26,6 +26,8 @@ Four graph contracts are accepted:
     a spoken pitch contour are shortened before the flow sees it; a request can turn it on or off;
   - ``controls.edge_silence`` {default, styles, ramp_samples}: in those styles the audio before a request's first
     sounding phone and after its last one is faded to silence; a request can turn it on or off;
+  - ``controls.delivery.duration_pace_default`` {mode: "absent"}: when the pace of a request is 0, the duration graph
+    takes the pace slot (delivery slot 1) as absent, value 0; the pitch and flow graphs take the delivery unchanged;
   - under ``controls.delivery_modes.singing``: ``guidance_enabled`` (false: no guidance), ``pitch_model`` (a pitch graph
     per bucket that samples the contour of a phrase sung from the score; its inputs, sampler and packing), and the
     planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks``, ``diction``, ``consonant_fit`` and

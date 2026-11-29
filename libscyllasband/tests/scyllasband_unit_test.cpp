@@ -16,6 +16,7 @@
 #include <fstream>
 #include <functional>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <memory>
 #include <optional>
@@ -186,13 +187,14 @@ void unicode_suite(const Json& fixture) {
 // frames * 512 - 256 samples of 0.1.
 // What the fake graphs were called with: the component, the style row (the duration graph's style_id, the pitch and flow
 // graphs' delivery_mode_id; -1 where the graph has no such input), whether intensity or pace was set, the identity vector's
-// first value (v5), and for flow calls whether the melody was all zero and the time.
+// first value (v5), whether the pace slot was set, and for flow calls whether the melody was all zero and the time.
 struct FakeCall {
     std::string name;
     int64_t mode = -1;
     bool melody_zero = false;
     float time = 0.0f;
     bool present = false;
+    bool pace_present = false;
     float identity = 0.0f;
     bool contour_zero = false;  // v5_2 flow calls: the contour input was all zero
 };
@@ -217,6 +219,7 @@ public:
             if (plain) {
                 const uint8_t* set = static_cast<const uint8_t*>(inputs[6].data);
                 call.present = std::any_of(set, set + 5, [](uint8_t value) { return value != 0; });
+                call.pace_present = set[1] != 0;
                 const std::size_t v5 = plain + (pitch ? 4 : 2);
                 const bool with_contour = flow && inputs.size() == v5 + 1;   // v5_2: the sung contour follows the style row
                 if (inputs.size() == v5 || with_contour) call.identity = *static_cast<const float*>(inputs[v5 - 2].data);
@@ -1554,6 +1557,42 @@ void v5_2_suite(const Json& fixture) {
             any_flow = any_flow || flow;
         }
         expect(same && any_flow && static_cast<int64_t>(rapped.size()) == rap_frames * 512, "rap takes its own row on each graph and no creak rule");
+    }
+
+    // A pace of 0 as an absent pace slot on the duration graph, where the bundle declares it
+    // (controls.delivery.duration_pace_default): the pitch and flow graphs keep the slot, and so does any other pace.
+    {
+        Json declared = files.get("default");
+        Json manifest = declared.get("manifest.json"), controls = manifest.get("controls"), delivery = controls.get("delivery");
+        delivery.set("duration_pace_default", Json::parse(R"({"mode": "absent"})"));
+        controls.set("delivery", delivery);
+        manifest.set("controls", controls);
+        declared.set("manifest.json", manifest);
+        const FakeBundle bundle(declared);
+        Json paced = fixture.get("stream").get("records");
+        for (Json& record : paced.elements()) record.set("pace", Json(0.5));
+        // {duration calls with the pace slot set, without it, other graphs' calls with it, without it}
+        auto slots = [&](const FakeBundle& from, const Json& content, const Json& records) {
+            std::vector<FakeCall> log;
+            auto spoken = fake_engine(from, content, &log);
+            SynthesisOptions options;
+            options.steps = 1;
+            options.seed = 3;
+            synthesize_plan_stream(*spoken, plan_records(*spoken, records), options, [](const StreamEvent&) { return true; });
+            std::array<int, 4> counts{};
+            for (const FakeCall& call : log) {
+                const bool duration = call.name == "duration_predictor";
+                if (!duration && call.name.rfind("vector_estimator", 0) != 0 && call.name.rfind("pitch_estimator", 0) != 0) continue;
+                if (!call.present) continue;  // a target too short for intensity and pace
+                ++counts[(duration ? 0 : 2) + (call.pace_present ? 0 : 1)];
+            }
+            return counts;
+        };
+        const auto zero = slots(bundle, declared, fixture.get("stream").get("records")), half = slots(bundle, declared, paced);
+        const auto plain = slots(*bundles.at("default"), files.get("default"), fixture.get("stream").get("records"));
+        expect(zero[0] == 0 && zero[1] > 0 && zero[2] > 0 && zero[3] == 0, "a pace of 0 is absent on the duration graph alone where the bundle declares it");
+        expect(half[0] > 0 && half[1] == 0 && half[2] > 0 && half[3] == 0, "another pace reaches every graph");
+        expect(plain[0] > 0 && plain[1] == 0 && plain[2] > 0 && plain[3] == 0, "a bundle that declares nothing sends a pace of 0 as set");
     }
 
     // The edge-silence rule: the helper against the Python one, and a rap stream whose first and last targets are faded.

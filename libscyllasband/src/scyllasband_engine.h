@@ -348,6 +348,9 @@ private:
     std::vector<float> decode_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     // The delivery graph inputs for a target: none set when it has fewer than min_spoken_phones spoken phones.
     void target_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
+    // The duration graph's delivery for a target: target_delivery, with the pace slot absent when the pace is 0 and the
+    // bundle declares that (controls.delivery.duration_pace_default {mode: "absent"}).
+    void duration_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
     double pause_scale(const DeliveryTensors& delivery) const;
     const std::vector<float>& identity(int64_t voice_row) const;  // v5: the voice's fixed identity vector
 
@@ -378,6 +381,7 @@ private:
     // Delivery (controls.delivery, controls.pace_pauses) and pitch (controls.pitch).
     double z_scale_ = 5.0, z_limit_ = 2.5, pace_pause_per_sd_ = 0.0;
     int min_spoken_phones_ = 4;
+    bool duration_pace_absent_ = false;  // controls.delivery.duration_pace_default: a pace of 0 is absent on the duration graph
     double ranges_[3][2] = {{-2.0, 2.0}, {-2.0, 2.0}, {-2.0, 2.0}};
     std::map<std::string, std::array<double, 3>> voice_defaults_;
     double pitch_center_ = 10.0, pitch_scale_ = 6.0, melody_center_ = 16.65, melody_scale_ = 24.0, voiced_threshold_ = 0.5, knee_ = 2.0;

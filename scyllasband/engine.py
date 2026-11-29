@@ -464,6 +464,9 @@ class Engine:
         self.min_spoken_phones = int(delivery.get("min_spoken_phones", 4))
         self.control_ranges = {str(k): tuple(v) for k, v in (delivery.get("ranges") or {}).items()}
         self.voice_defaults = {str(k): dict(v) for k, v in (delivery.get("defaults") or {}).items()}
+        # Optional (controls.delivery.duration_pace_default {mode: "absent"}): a pace of 0 reaches the duration graph as an
+        # absent pace slot; the pitch and flow graphs take the delivery as given.
+        self.duration_pace_absent = str((delivery.get("duration_pace_default") or {}).get("mode", "")) == "absent"
         self.pace_pause_per_sd = float((controls.get("pace_pauses") or {}).get("per_sd", 0.0))
         self.pitch = dict(controls["pitch"])
         self.pitch_sampler = str(self.pitch.get("sampler", {}).get("default", "euler")).lower()
@@ -677,6 +680,15 @@ class Engine:
         spoken = sum(1 for p in phones if not str(p).startswith("<") and not is_non_acoustic_phone_modifier(p))
         return (values, np.zeros_like(present)) if spoken < self.min_spoken_phones else (values, present)
 
+    def duration_delivery(self, phones: Sequence[str], delivery: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
+        """The duration graph's delivery for a target: :meth:`target_delivery`, with the pace slot absent when the pace is 0
+        and the bundle declares that (``controls.delivery.duration_pace_default``)."""
+        values, present = self.target_delivery(phones, delivery)
+        if self.duration_pace_absent and present[0, 1] and float(values[0, 1]) == 0.0:
+            present = present.copy()
+            present[0, 1] = False
+        return values, present
+
     def pause_scale(self, delivery: Sequence[Any]) -> float:
         """Pause frames move with pace: exp(per_sd * pace), pace in standard deviations (graph slot 1 x z_scale)."""
         values, present = np.asarray(delivery[0], np.float32), np.asarray(delivery[1], bool)
@@ -797,7 +809,7 @@ class Engine:
                                           sentence.after_ids[:self.context_phones], self.span_width)
         width, graph = self._span_graph(len(span), 0, "duration_predictor")
         ids, segs, mask = _pad(span, width), _pad(segments, width), _pad([True] * len(span), width, False)
-        values, present = self.target_delivery(sentence.phones, delivery)
+        values, present = self.duration_delivery(sentence.phones, delivery)
         frames = self._run(graph, span_phone_ids=ids, span_segment_ids=segs, span_mask=mask,
                            voice_id=_scalar(voice), language_id=_scalar(language), delivery_values=values, delivery_present=present,
                            **self.identity_feeds(voice), **self.style_feeds(style))

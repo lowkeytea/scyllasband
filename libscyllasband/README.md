@@ -161,6 +161,8 @@ states, and draws its noise from the target's seed. Everything else applies only
 `controls.delivery_modes.flow_ids` (a style's own row on the flow graph), `controls.creak_rule`, `controls.edge_silence`,
 and under `controls.delivery_modes.singing` the keys `guidance_enabled`, `pitch_model` (a pitch graph for singing from
 the score), `timing`, `phrase_room`, `phrase_fade`, `gap_marks`, `diction`, `consonant_fit` and `beat_shift`.
+Where a bundle declares `controls.delivery.duration_pace_default` with mode `absent`, a pace of 0 reaches the duration
+graph as an absent pace slot, while the pitch and flow graphs take the delivery unchanged.
 `scyllasband/contract.py` describes each key. Bundles under the earlier contracts are read and rendered as before.
 
 ### The creak rule and edge-silence switches (ABI 3.3)

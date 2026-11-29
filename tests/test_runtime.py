@@ -882,6 +882,31 @@ class EngineTest(unittest.TestCase):
                 if "delivery_present" in call:
                     self.assertEqual(call["delivery_present"][0].tolist(), expected, call["name"])
 
+    def test_a_bundle_may_take_a_pace_of_zero_as_absent_on_the_duration_graph(self):
+        block = dict(z_scale=5.0, z_limit=2.5, min_spoken_phones=4, ranges=dict(DEFAULT_RANGES),
+                     defaults=dict(scylla=dict(intensity=0.0, pace=0.0, pitch=0.0)))
+        declared = dict(block, duration_pace_default=dict(mode="absent"))
+        short = Sentence(phones=["<sil>", "ˈ", "a", "b", "a", "<end_stmt>", "<sil>"], word_starts=[])   # 3 spoken phones
+        long = Sentence(phones=["<sil>", "a", "b", "a", "b", "<end_stmt>", "<sil>"], word_starts=[])     # 4
+        both, intensity_only, neither = [True, True, False, False, False], [True, False, False, False, False], [False] * 5
+        for delivery, request, sentence, duration, others in ((declared, None, long, intensity_only, both),
+                                                              (declared, dict(intensity=1.0, pace=0.0), long, intensity_only, both),
+                                                              (declared, dict(pace=0.5), long, both, both),
+                                                              (declared, dict(pace=-2.0), long, both, both),
+                                                              (declared, None, short, neither, neither),
+                                                              (block, None, long, both, both),
+                                                              (dict(block, duration_pace_default=dict(mode="other")), None, long, both, both)):
+            engine = _fake_engine(delivery=delivery)
+            values = engine.delivery_inputs("scylla", request)[:2]
+            engine.synthesize_sentence(sentence, voice="scylla", language="en_us", delivery=values, steps=1, rng=np.random.default_rng(0))
+            calls = [c for c in engine._fake.calls if "delivery_present" in c]
+            self.assertTrue(any(c["name"] == "duration_predictor" for c in calls) and len(calls) > 1)
+            for call in calls:
+                expected = duration if call["name"] == "duration_predictor" else others
+                self.assertEqual(call["delivery_present"][0].tolist(), expected, (request, call["name"]))
+                self.assertEqual(call["delivery_values"][0].tolist(), values[0][0].tolist(), call["name"])
+            self.assertEqual(values[1][0].tolist(), both)     # the request's own tensors are left as they were
+
     def test_pace_moves_pauses_even_when_unset(self):
         engine = _fake_engine(frames_per_phone=4.0)
         sentence = Sentence(phones=["<sil>", "a", "b", "<end_stmt>", "<sil>"], word_starts=[])

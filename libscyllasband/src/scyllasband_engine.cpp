@@ -495,6 +495,7 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     z_scale_ = delivery.get("z_scale").num(5.0);
     z_limit_ = delivery.get("z_limit").num(2.5);
     min_spoken_phones_ = static_cast<int>(delivery.get("min_spoken_phones").integer(4));
+    duration_pace_absent_ = delivery.get("duration_pace_default").get("mode").str() == "absent";
     for (std::size_t i = 0; i < 3; ++i) {
         const Json& range = delivery.get("ranges").get(kDeliveryControls[i]);
         if (range.size() == 2) {
@@ -902,6 +903,11 @@ void Engine::target_delivery(const std::vector<std::string>& phones, const Deliv
     }
 }
 
+void Engine::duration_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const {
+    target_delivery(phones, delivery, values, present);
+    if (duration_pace_absent_ && present[1] && values[1] == 0.0f) present[1] = 0;
+}
+
 double Engine::pause_scale(const DeliveryTensors& delivery) const {
     const double pace = delivery.present[1] ? static_cast<double>(delivery.values[1]) * z_scale_ : 0.0;
     return std::exp(pace_pause_per_sd_ * pace);
@@ -1084,7 +1090,7 @@ std::vector<int> Engine::durations(const Sentence& sentence, int64_t voice, int6
     int64_t voice_id = voice, language_id = language;
     float values[5];
     uint8_t present[5];
-    target_delivery(sentence.phones, delivery, values, present);
+    duration_delivery(sentence.phones, delivery, values, present);
     std::vector<TensorView> duration_inputs = {view(DType::i64, {1, width}, ids.data()), view(DType::i64, {1, width}, segs.data()),
                                                view(DType::b8, {1, width}, mask.data()), view(DType::i64, {1}, &voice_id),
                                                view(DType::i64, {1}, &language_id), view(DType::f32, {1, 5}, values),
