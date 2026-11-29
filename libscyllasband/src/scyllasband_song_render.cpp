@@ -118,8 +118,10 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
         for (const ScoreNote& note : item.phrase.notes) {
             if (!note.rest()) last_note = std::max(last_note, note.end);
         }
-        const std::vector<float> audio = gate_phrase(engine.decode(result.latents, result.frames, decode), sample_rate,
-                                                     item.phrase.notes.front().start, last_note);
+        // A v5_2 phrase keeps its whole length (room for a breath) and only fades out at its end.
+        const std::vector<float> decoded = engine.decode(result.latents, result.frames, decode);
+        if (engine.singing().phrase_room) last_note = static_cast<double>(decoded.size()) / sample_rate - kRelease - kLeadGate;
+        const std::vector<float> audio = gate_phrase(decoded, sample_rate, item.phrase.notes.front().start, last_note);
         const int64_t offset = starts[static_cast<std::size_t>(item.index)];
         // The part of the phrase on the song's timeline (a lead-in before the song's start is cut).
         const int64_t placed = static_cast<int64_t>(audio.size()) - std::min<int64_t>(std::max<int64_t>(-offset, 0), static_cast<int64_t>(audio.size()));

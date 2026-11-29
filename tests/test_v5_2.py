@@ -15,7 +15,8 @@ from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_
 from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
-from scyllasband.singing import Note, Word, note_syllables, plan_song, score_durations, sing, singing_styles
+from scyllasband.singing import (PHRASE_ROOM_SECONDS, Note, Word, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
+                                 singing_styles)
 from scyllasband.streaming import StreamOptions, synthesize_plan_stream
 from test_runtime import _FakeGraphs
 from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle, _v5_engine
@@ -388,6 +389,33 @@ class SingingV52Test(unittest.TestCase):
         score = dict(SCORE, notes=[["hello~1", "C4", 2], ["hello~2", "D4", 2], *SCORE["notes"][1:]])
         self.assertNotEqual(plan_song(score, _engine(), "scylla", "en_us", pad=PAD).phrases[0].durations,
                             plan_song(score, _v5_engine(), "scylla", "en_us", pad=PAD).phrases[0].durations)
+
+    def test_phrases_run_on_to_the_next_and_long_rests_are_marked(self):
+        phones, durations, starts = mark_sounded_rests(["<sil>", "a", "<sil>", "b", "<sil>", "o", "<sil>"], [20, 3, 15, 2, 14, 4, 30], [3, 5],
+                                                       "<nonverbal>")
+        # The leading silence and the short rest stay bare; the marks take no frames, and the word starts move with them.
+        self.assertEqual(phones, ["<sil>", "a", "<nonverbal>", "<sil>", "b", "<sil>", "o", "<nonverbal>", "<sil>"])
+        self.assertEqual((durations, starts), ([20, 3, 0, 15, 2, 14, 4, 0, 30], [4, 6]))
+        frame = HOP / 24000
+        new, old = (plan_song(SCORE, engine, "scylla", "en_us", pad=PAD) for engine in (_engine(), _v5_engine()))
+        first, last = new.phrases
+        # The first phrase runs to the start of the second; the last one is PHRASE_ROOM_SECONDS longer than before (neither
+        # past the bundle's largest bucket, 16 frames here).
+        self.assertEqual(first.frames, min(16, int(round((round(last.phrase.start, 4) - round(first.phrase.start, 4)) / frame))))
+        self.assertEqual(last.frames, min(16, old.phrases[1].frames + int(round(PHRASE_ROOM_SECONDS / frame))))
+        self.assertTrue(first.frames > old.phrases[0].frames and last.frames > old.phrases[1].frames)
+        self.assertAlmostEqual(first.phrase.end, first.phrase.start + first.frames * frame)
+        self.assertAlmostEqual(new.seconds, last.phrase.start + last.frames * frame)
+        for item in new.phrases:   # a mark of no frames in front of every long silence after the first word, and nowhere else
+            marks = [i for i, phone in enumerate(item.sentence.phones) if phone == "<nonverbal>"]
+            long_rests = [i for i, (phone, frames) in enumerate(zip(item.sentence.phones, item.durations)) if phone == "<sil>" and i and frames >= 15]
+            self.assertEqual(([i + 1 for i in marks], [item.durations[i] for i in marks]), (long_rests, [0] * len(marks)))
+        self.assertFalse(any("<nonverbal>" in item.sentence.phones for item in old.phrases))
+        # The phrase fades only at its end: its closing rest is not gated away.
+        engine = _engine()
+        result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD)
+        self.assertEqual(result.audio.size, int(np.ceil(new.seconds * 24000)))
+        self.assertTrue(np.abs(result.audio[-HOP * 2:-HOP]).min() > 0 and result.audio[-200:].max() == 0)
 
     def test_a_phrase_is_one_flow_call_per_evaluation_from_the_score_alone(self):
         engine = _engine()

@@ -32,6 +32,7 @@ public:
     bool has_decoder(const std::string& decoder) const override { return engine_.has_decoder(decoder); }
     std::vector<std::string> available_decoders() const override { return engine_.available_decoders(); }
     std::string default_decoder() const override { return engine_.default_decoder(); }
+    bool knows_phone(const std::string& phone) const override { return engine_.knows_phone(phone); }
 
 private:
     Engine& engine_;

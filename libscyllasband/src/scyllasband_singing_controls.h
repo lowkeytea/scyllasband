@@ -29,6 +29,11 @@ struct SingingControls {
     std::string guidance_steps = "all";  // the evaluations guidance runs on: all, first_half (flow time below 0.5) or none
     // v5_2: a word sung on several notes is timed one syllable per note where its syllables match its notes.
     bool syllable_timing = false;
+    // v5_2: each phrase runs on to the start of the next (the last one phrase_room seconds longer) and fades only at its very
+    // end, and every <sil> of at least sounded_rest_frames after its first word carries `rest_mark` (the bundle's sounded-pause
+    // token, with no frames; empty: no marks).
+    bool phrase_room = false;
+    std::string rest_mark;
     bool guidance_enabled = true;        // false (singing.guidance_enabled): the bundle sings without guidance, one flow call a step
     std::optional<int> register_floor;   // the lowest MIDI note the register may put a song on (singing.register_floor)
     // Whether the preferred decoder must be there (v5, unless controls.decoders marks it "required": false); otherwise a

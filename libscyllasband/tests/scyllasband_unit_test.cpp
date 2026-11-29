@@ -1696,6 +1696,16 @@ void v5_2_suite(const Json& fixture) {
             same = close_to(sung_block_f0(singer->sung_pitch(plan.phrases[i].melody, plan.phrases[i].frames)), floats(c.get("blocks")[i]), 2e-6);
         }
         expect(same, "a sung phrase: the decoder's pitch is the score's melody");
+        // The plan: room at the phrase ends and the sounded-pause mark on its long rests, as the Python planner gives them.
+        bool planned = plan.phrases.size() == c.get("plan").size();
+        for (std::size_t i = 0; planned && i < plan.phrases.size(); ++i) {
+            const Json& want = c.get("plan")[i];
+            const std::vector<int>& d = plan.phrases[i].durations;
+            const std::vector<int>& w = plan.phrases[i].sentence.word_starts;
+            planned = plan.phrases[i].sentence.phones == strings(want.get("phones")) && std::vector<int64_t>(d.begin(), d.end()) == ints(want.get("durations")) &&
+                      std::vector<int64_t>(w.begin(), w.end()) == ints(want.get("word_starts")) && std::abs(plan.phrases[i].phrase.end - want.get("end").num()) < 1e-9;
+        }
+        expect(planned, "a sung plan: phrase lengths and sounded-pause marks");
         request.guidance = 3.0;
         std::string error;
         try {

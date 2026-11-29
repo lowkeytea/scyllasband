@@ -44,6 +44,8 @@ public:
     virtual int64_t max_phrase_frames() const = 0;
     virtual bool has_decoder(const std::string& decoder) const = 0;
     virtual std::vector<std::string> available_decoders() const = 0;  // sorted
+    // Whether `phone` is in the bundle's phone vocabulary.
+    virtual bool knows_phone(const std::string& phone) const { (void)phone; return false; }
     // The decoder a preferred singing decoder the bundle lacks gives way to: the bundle's speech decoder.
     virtual std::string default_decoder() const { return "vocos"; }
 };
@@ -117,6 +119,11 @@ struct SongPlan {
     double seconds() const;
     Json to_json(bool with_melody = false) const;
 };
+
+// v5_2 bundles: the last phrase of a song runs this much past its end (the others run on to the next phrase's start), and a
+// silence of at least this many frames after a phrase's first word carries the sounded-pause mark.
+constexpr double kPhraseRoomSeconds = 0.45;
+constexpr int kSoundedRestFrames = 15;
 
 struct PlanSettings {
     bool use_register = true;

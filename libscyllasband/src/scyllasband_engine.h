@@ -238,6 +238,7 @@ public:
     bool feeds_delivery_mode() const { return feeds_delivery_mode_; }
     bool v5() const { return v5_; }
     bool v5_2() const { return v5_2_; }
+    bool knows_phone(const std::string& phone) const { return phone_to_id_.count(phone) != 0; }
     // Whether a target sung from the score gets its contour from the bundle's pitch graph (it then draws pitch noise).
     bool sings_from_pitch_graph() const { return sung_pitch_graphs_; }
     // The decoder speech uses: vocos where the bundle declares it (every bundle before v5_2), else the decoder behind the

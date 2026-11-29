@@ -556,12 +556,35 @@ SongPlan plan_song(const Score& input, SongFrontend& frontend, const std::string
         const Phrase& phrase = phrases[index];
         std::vector<std::string> words;
         for (const ScoreWord& word : phrase.words) words.push_back(word.text);
-        const int64_t total = round_half_even(phrase.notes.back().end * sample_rate / hop) + 2;
+        int64_t total = round_half_even(phrase.notes.back().end * sample_rate / hop) + 2;
+        if (controls.phrase_room) {   // room at the line's end: on to the next phrase's start (times to 0.1 ms), the last one a breath longer
+            auto tenth_ms = [](double seconds) { return std::round(seconds * 1e4) / 1e4; };
+            const double room = index + 1 < phrases.size() ? tenth_ms(phrases[index + 1].start) - tenth_ms(phrase.start)
+                                                           : static_cast<double>(total) * hop / sample_rate + kPhraseRoomSeconds;
+            total = std::min(std::max(total, round_half_even(room * sample_rate / hop)), max_frames);
+        }
         // v5: read and timed as the model's sung rows were (the phrase read once, no non-verbal table).
         auto [phones, starts] = controls.v5 ? word_layout(line_phones(words, frontend, language)) : word_phones(words, frontend, language);
         std::vector<int> durations = controls.v5 ? score_durations(phones, starts, phrase.words, total, share, hop, sample_rate,
                                                                    controls.syllable_timing ? &phrase.notes : nullptr)
                                                  : phone_durations(phones, starts, phrase.words, total, share, hop, sample_rate);
+        if (controls.phrase_room && !controls.rest_mark.empty() && frontend.knows_phone(controls.rest_mark)) {
+            // The sounded-pause mark in front of every long silence after the first word (singing.py mark_sounded_rests).
+            std::vector<std::string> marked;
+            std::vector<int> marked_durations, moved;
+            for (std::size_t i = 0; i < phones.size(); ++i) {
+                if (phones[i] == kSilencePhone && i > 0 && durations[i] >= kSoundedRestFrames) {
+                    marked.push_back(controls.rest_mark);
+                    marked_durations.push_back(0);
+                }
+                moved.push_back(static_cast<int>(marked.size()));
+                marked.push_back(phones[i]);
+                marked_durations.push_back(durations[i]);
+            }
+            for (int& start : starts) start = moved[static_cast<std::size_t>(start)];
+            phones = std::move(marked);
+            durations = std::move(marked_durations);
+        }
         int64_t frames = 0;
         for (int value : durations) frames += value;
         if (frames > max_frames) {
@@ -572,6 +595,7 @@ SongPlan plan_song(const Score& input, SongFrontend& frontend, const std::string
         PhrasePlan item;
         item.index = static_cast<int>(index);
         item.phrase = phrase;
+        if (controls.phrase_room) item.phrase.end = phrase.start + static_cast<double>(frames) * hop / sample_rate;
         item.sentence.phones = std::move(phones);
         item.sentence.word_starts = std::move(starts);
         item.durations = std::move(durations);

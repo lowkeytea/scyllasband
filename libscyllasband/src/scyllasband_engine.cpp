@@ -287,6 +287,8 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
         for (const auto& [voice_id, center] : singing.get("voice_midi_center").items()) singing_.voice_center[voice_id] = center.num();
         singing_.v5 = v5_;
         singing_.syllable_timing = v5_2_;
+        singing_.phrase_room = v5_2_;
+        singing_.rest_mark = v5_2_ ? controls.get("pause_marks").get("token").str() : std::string();
         for (const auto& [alias, style] : modes.get("aliases").items()) singing_.aliases.emplace_back(alias, style.str());
     }
     auto spoken = singing_.mode_ids.find("spoken");

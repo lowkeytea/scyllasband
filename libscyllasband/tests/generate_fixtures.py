@@ -813,6 +813,10 @@ def v5_2_cases(rng: random.Random) -> dict:
                      decoder=result.metadata["decoder"], steps=result.metadata["steps"], guidance=result.metadata["guidance"],
                      frames=[p["frames"] for p in result.metadata["phrases"]], samples=int(result.audio.size))
     plan = singing.plan_song(fakes.SCORE, sung, "scylla", "en_us", pad=fakes.PAD)
+    sing_case["plan"] = [dict(phones=list(item.sentence.phones), durations=list(item.durations), word_starts=list(item.sentence.word_starts),
+                              end=item.phrase.end) for item in plan.phrases]
+    marked = singing.mark_sounded_rests(["<sil>", "a", "<sil>", "b", "<sil>", "o", "<sil>"], [20, 3, 15, 2, 14, 4, 30], [3, 5], "<nonverbal>")
+    sing_case["marked"] = [list(part) for part in marked]
     sing_case["blocks"] = [numbers(sung_block_f0(sung.sung_pitch(item.melody))) for item in plan.phrases]
     try:
         singing.sing(sung, fakes.SCORE, "scylla", "en_us", guidance=3.0, pad=fakes.PAD)
