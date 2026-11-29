@@ -187,7 +187,7 @@ switches it the same way.
 
 ### Singing (ABI 3.1)
 
-A v4 bundle (`voices_json` → `"singing": {"supported": true, ...}`) sings a melody score:
+A bundle that sings (v4 and `_v5_2`; `voices_json` → `"singing": {"supported": true, ...}`) sings a melody score:
 
 ```c
 ScyllasBandSingRequest request;
@@ -216,7 +216,8 @@ A score is `{"text", "bpm", "style": "pop" | "ballad", "notes": [[label, note, b
 octave (`C4`, `F#3`, `Bb3`) or `rest` (label `-`), and a word over several notes is numbered (`ba~1`, `by~2`). The song is
 split into phrases at rests of 0.25 s or more, moved by octaves into the voice's sung range (`use_register`) after
 `transpose`, and each phrase is sung with the bundle's singing settings (`v4-20261106`: 4 Euler steps without guidance)
-through BigVGAN, or Vocos with `decoder = "vocos"`. Phrase *i* draws its noise from `seed + i`. Score parse, fit and
+through BigVGAN, or Vocos with `decoder = "vocos"`; a `_v5_2` bundle sings through its one decoder. Phrase *i* draws its
+noise from `seed + i`. Score parse, fit and
 preview don't wait for a request in progress, so an editor can call them while a song renders.
 
 On LiteRT each bucket graph a process opens keeps its own working memory, about 2 MB per latent frame for BigVGAN, so a
@@ -313,8 +314,9 @@ build/litert/scyllasband_speak --bundle ../scyllasband/models/litert --voice gwe
     --score ../scyllasband/models/melodies/phrase_pop_02.json --turbo-sing --timings 3       # Vocos, timed
 ```
 
-`--score` sings a score on a v4 bundle, with `--decoder bigvgan|vocos` (`--turbo-sing` = Vocos), `--sing-steps`,
-`--guidance`, `--transpose` and `--no-register`.
+`--score` sings a score on a bundle that sings, with `--sing-steps`, `--guidance`, `--transpose` and `--no-register`; on a
+v4 bundle `--decoder bigvgan|vocos` picks the decoder (`--turbo-sing` = Vocos), and a `_v5_2` bundle sings through its
+one decoder.
 
 `--style` speaks the text in one of the bundle's speech styles (`scyllasband_voices_json` `"speech_styles"`), as one record
 through `scyllasband_synthesize_records_style_stream`; a style the bundle cannot speak is refused with the library's error.
