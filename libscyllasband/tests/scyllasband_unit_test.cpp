@@ -1656,6 +1656,16 @@ void v5_2_suite(const Json& fixture) {
         std::vector<float> blocks;
         for (std::size_t i = 0; i + 255 < audio.size(); i += 256) blocks.push_back(audio[i] * 1000.0f);
         expect(same && close_to(blocks, floats(c.get("blocks")), 1e-5), "a decode through the decoder's window");
+        // The same decoder named at the window's bucket only: the bundle opens and decodes the same.
+        std::vector<FakeCall> only_calls;
+        auto only = open("window_only", &only_calls);
+        only->set_decoder_noise([](int, uint64_t, bool, int64_t samples, float* out) { std::fill_n(out, samples, 0.0f); });
+        std::vector<float> only_lead;
+        request.lead_out = &only_lead;
+        const std::vector<float> again = only->decode(latents, frames, request);
+        bool through_window = !only_calls.empty();
+        for (const FakeCall& call : only_calls) through_window = through_window && (call.name.rfind("vocoder", 0) != 0 || call.name == c.get("graph").str());
+        expect(through_window && again == audio && only_lead == lead, "a windowed decoder named at its window's bucket only");
     }
 
     // JoinBlend against streaming.py's: what each target plays and carries over, then the passage's end.

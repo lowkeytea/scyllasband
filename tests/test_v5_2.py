@@ -12,7 +12,7 @@ from unittest import mock
 import numpy as np
 
 from scyllasband.cli import build_parser
-from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
+from scyllasband.contract import (BundleError, validate_bundle_layout, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
                                   VOCODER_INPUTS_V5_2, validate_bundle_layout, vector_inputs)
 from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
 from scyllasband.planner import plan_records, records_from_text
@@ -324,6 +324,23 @@ class SpeechV52Test(unittest.TestCase):
                 self.assertTrue(np.all(np.abs(gap - np.round(gap)) < 1e-6))
                 carried += 1
         self.assertGreater(carried, 0)
+
+    def test_a_windowed_decoder_may_be_named_at_its_window_bucket_only(self):
+        def window_only(manifest, window=True):
+            if window:
+                manifest["controls"]["decoders"]["pulse"]["window"] = dict(frames=8, context=2)
+            for bucket in manifest["controls"]["target_buckets"]["buckets"]:
+                if bucket["latent_frames"] != 8:
+                    manifest["components"].pop(bucket.pop("vocoder"))
+        engine = _engine(mutate=window_only)
+        validate_bundle_layout(engine.bundle_dir)
+        self.assertEqual((engine.decoder_windows, engine.decoder_graphs["pulse"]), ({"pulse": (8, 2)}, {8: "vocoder_8"}))
+        audio = engine.decode(np.zeros((24, 14), np.float32), voice="scylla", language="en_us", pitch=np.full(14, 150.0, np.float32),
+                              rng=np.random.default_rng(0))
+        self.assertEqual(audio.shape, (14 * HOP,))
+        self.assertTrue(all(c["name"] == "vocoder_8" for c in _calls(engine, "vocoder")))
+        with self.assertRaisesRegex(BundleError, "vocoder"):   # without the window every bucket names its decoder
+            validate_bundle_layout(_engine(mutate=lambda manifest: window_only(manifest, window=False)).bundle_dir)
 
     def test_a_join_without_the_render_fades_out(self):
         blend = JoinBlend(4, 2)

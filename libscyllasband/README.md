@@ -172,7 +172,8 @@ is not kept, is set to carry the sequence's phase in (`carried_phase_block`); th
 latent front normalizes over the frames of each call, so windows render within about 50 dB of one whole decode on speech
 (log-mel distance 0.002). With a 256-frame window and 16 frames of context, the 71 s example song keeps one decoder graph
 instead of one per bucket: on a Mac it peaks at 428 MB instead of 661 MB with Core ML on the GPU (5 % slower), and speech
-at 376 MB instead of 454 MB.
+at 376 MB instead of 454 MB. A bundle may name such a decoder at its window's bucket only: its buckets then leave
+`vocoder` out, and the decoder decodes every length through the window's graph.
 
 A decoder that takes pitch and noise renders the last ~20 ms of every decode with a burst of noise, while the same
 samples decoded with frames after them are clean. Speech targets are joined around it: the last 40 ms of each target are

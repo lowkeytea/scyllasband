@@ -514,7 +514,7 @@ class Engine:
         self.decode_context = int(controls.get("decoding", {}).get("context_frames", 48))
         self.latent_dim = int(self.manifest["audio"]["latent_dim"])
         buckets = controls["target_buckets"]["buckets"]
-        self.buckets = sorted((int(b["latent_frames"]), str(b["vector_estimator"]), str(b["vocoder"])) for b in buckets)
+        self.buckets = sorted((int(b["latent_frames"]), str(b["vector_estimator"]), str(b.get("vocoder") or "")) for b in buckets)
         self.pitch_graphs = {int(b["latent_frames"]): str(b["pitch_estimator"]) for b in buckets}
         # Decoder graphs per bucket, by decoder name: a bucket names a decoder's component under that component's base
         # name ("vocoder", "vocoder_bigvgan"); an optional decoder may be missing from some or all buckets.

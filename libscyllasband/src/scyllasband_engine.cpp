@@ -588,11 +588,19 @@ void Engine::validate() const {
     std::vector<std::pair<std::string, const std::vector<std::string>*>> expected = {
         {"g2p", nullptr}, {"duration_predictor", &duration_inputs}, {"vector_context_encoder", &kContextInputs},
         {controls.get("pitch").get("context_encoder").str("pitch_context_encoder"), &kContextInputs}};
+    // A speech decoder that declares a window (controls.decoders.<name>.window) decodes every length through its window's
+    // graph, so a bucket may leave it out; at least one bucket names it.
+    bool windowed = false, named = false;
+    for (const auto& [name, spec] : controls.get("decoders").items()) {
+        windowed = windowed || (spec.get("component").str("vocoder") == "vocoder" && spec.get("window").get("frames").integer(0) > 0);
+    }
+    for (const Json& b : buckets.elements()) named = named || !b.get("vocoder").str().empty();
+    if (windowed && !named) throw std::invalid_argument("Bundle buckets name no vocoder (a windowed decoder needs its window's bucket)");
     for (const Json& b : buckets.elements()) {
         if (b.get("pitch_estimator").str().empty()) throw std::invalid_argument("Bundle bucket has no pitch_estimator");
         expected.emplace_back(b.get("vector_estimator").str(), &vector_inputs);
         expected.emplace_back(b.get("pitch_estimator").str(), &pitch_inputs);
-        expected.emplace_back(b.get("vocoder").str(), &vocoder_inputs);
+        if (!windowed || !b.get("vocoder").str().empty()) expected.emplace_back(b.get("vocoder").str(), &vocoder_inputs);
         if (!b.get("vector_estimator_first").str().empty()) expected.emplace_back(b.get("vector_estimator_first").str(), &vector_inputs);
         if (!b.get("vector_flow").str().empty()) expected.emplace_back(b.get("vector_flow").str(), &flow_inputs);
         if (!b.get("vector_flow_first").str().empty()) expected.emplace_back(b.get("vector_flow_first").str(), &flow_inputs);

@@ -139,10 +139,19 @@ def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
             if str(spec.get("component") or "vocoder") != "vocoder":
                 optional_keys[str(spec["component"])] = vocoder_inputs
     optional: dict[str, tuple[str, ...]] = {}
+    # A speech decoder that declares a window (controls.decoders.<name>.window) decodes every length through its window's
+    # graph, so a bucket may leave it out; at least one bucket names it.
+    windowed = any(spec.get("component", "vocoder") == "vocoder" and int((spec.get("window") or {}).get("frames", 0)) > 0
+                   for spec in (controls.get("decoders") or {}).values())
+    if windowed and not any(bucket.get("vocoder") for bucket in buckets):
+        raise BundleError("Bundle buckets name no vocoder (a windowed decoder needs its window's bucket)")
     for bucket in buckets:
         expected[str(bucket["vector_estimator"])] = vector_inputs(graph_contract)
         expected[str(bucket["pitch_estimator"])] = PITCH_INPUTS_V5 if v5 else PITCH_INPUTS
-        expected[str(bucket["vocoder"])] = vocoder_inputs
+        if not bucket.get("vocoder") and not windowed:
+            raise BundleError(f"Bundle bucket of {bucket.get('latent_frames')} frames names no vocoder")
+        if bucket.get("vocoder"):
+            expected[str(bucket["vocoder"])] = vocoder_inputs
         for key, inputs in optional_keys.items():
             if bucket.get(key):
                 optional[str(bucket[key])] = inputs

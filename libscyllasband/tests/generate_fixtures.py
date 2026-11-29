@@ -924,6 +924,13 @@ def v5_2_cases(rng: random.Random) -> dict:
     def with_window(manifest):
         manifest["controls"]["decoders"]["pulse"]["window"] = dict(frames=8, context=2)
     windowed = engine_of("windowed", mutate=with_window, **fakes.WIDE)
+
+    def window_only(manifest):   # the decoder at the window's bucket only
+        with_window(manifest)
+        for bucket in manifest["controls"]["target_buckets"]["buckets"]:
+            if bucket["latent_frames"] != 8:
+                manifest["components"].pop(bucket.pop("vocoder"))
+    engine_of("window_only", mutate=window_only, **fakes.WIDE)
     frames, left = 12, 4
     hz = (100.0 * 2.0 ** rng_array(rng, frames, 0.0, 2.0)).astype(np.float32)
     left_hz = (100.0 * 2.0 ** rng_array(rng, left, 0.0, 2.0)).astype(np.float32)
