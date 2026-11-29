@@ -6,7 +6,7 @@
 
 namespace scyllasband {
 
-std::vector<float> gate_phrase(const std::vector<float>& input, int sample_rate, double first, double last) {
+std::vector<float> gate_phrase(const std::vector<float>& input, int sample_rate, double first, double last, double fade) {
     std::vector<float> audio = input;
     const int64_t size = static_cast<int64_t>(audio.size());
     // np.linspace(0, pi, ramp, dtype=float32), then 0.5 - 0.5 * cos in float32, as singing.py computes the ramp.
@@ -25,8 +25,17 @@ std::vector<float> gate_phrase(const std::vector<float>& input, int sample_rate,
     }
     const int64_t end = static_cast<int64_t>((last + kRelease) * sample_rate);
     if (end < size) {
-        const int64_t count = std::max<int64_t>(0, std::min(ramp, size - end));
-        for (int64_t i = 0; i < count; ++i) audio[static_cast<std::size_t>(end + i)] *= rise[static_cast<std::size_t>(ramp - 1 - i)];
+        const int64_t closing = std::max<int64_t>(1, static_cast<int64_t>(fade * sample_rate));
+        std::vector<float> fall = rise;   // the same ramp unless the fade has its own length
+        if (closing != ramp) {
+            fall.resize(static_cast<std::size_t>(closing));
+            for (int64_t i = 0; i < closing; ++i) {
+                const float x = closing > 1 ? static_cast<float>(pi * static_cast<double>(i) / static_cast<double>(closing - 1)) : 0.0f;
+                fall[static_cast<std::size_t>(i)] = 0.5f - 0.5f * std::cos(x);
+            }
+        }
+        const int64_t count = std::max<int64_t>(0, std::min(closing, size - end));
+        for (int64_t i = 0; i < count; ++i) audio[static_cast<std::size_t>(end + i)] *= fall[static_cast<std::size_t>(closing - 1 - i)];
         for (int64_t i = end + count; i < size; ++i) audio[static_cast<std::size_t>(i)] = 0.0f;
     }
     return audio;

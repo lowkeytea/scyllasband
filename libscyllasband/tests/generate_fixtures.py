@@ -815,7 +815,7 @@ def v5_2_cases(rng: random.Random) -> dict:
     plan = singing.plan_song(fakes.SCORE, sung, "scylla", "en_us", pad=fakes.PAD)
     sing_case["plan"] = [dict(phones=list(item.sentence.phones), durations=list(item.durations), word_starts=list(item.sentence.word_starts),
                               end=item.phrase.end) for item in plan.phrases]
-    marked = singing.mark_sounded_rests(["<sil>", "a", "<sil>", "b", "<sil>", "o", "<sil>"], [20, 3, 15, 2, 14, 4, 30], [3, 5], "<nonverbal>")
+    marked = singing.mark_sounded_rests(["<sil>", "a", "<sil>", "b", "<sil>", "o", "<sil>"], [20, 3, 15, 2, 14, 4, 30], [3, 5], "<nonverbal>", 15)
     sing_case["marked"] = [list(part) for part in marked]
     sing_case["blocks"] = [numbers(sung_block_f0(sung.sung_pitch(item.melody))) for item in plan.phrases]
     try:
@@ -885,13 +885,23 @@ def v5_2_cases(rng: random.Random) -> dict:
                                              steps=1, sampler="euler", durations=item.durations, melody=item.melody, delivery_mode=1,
                                              pitch_noise=np.ones((2, item.frames), np.float32), noise=np.ones((24, item.frames), np.float32))
         pitch_graph.append(dict(pitch=numbers(result.pitch), source=result.metadata["contour_source"]))
+    # Sung diction and rules a bundle states itself: the plans the Python planner gives.
+    def stated_rules(manifest):
+        manifest["controls"]["delivery_modes"]["singing"].update(
+            timing=dict(syllable_per_note=True), phrase_room=dict(to_next_phrase=False, last_phrase_seconds=0.1),
+            phrase_fade=dict(fade_seconds=0.01, silent_tail_seconds=0.0), gap_marks=dict(token="<nonverbal>", min_frames=2, after_first_word=True),
+            diction=dict(substitute=dict(o="a", w="l")))
+    stated = engine_of("sung_stated", mutate=stated_rules)
+    stated_plan = [dict(phones=list(item.sentence.phones), durations=list(item.durations), word_starts=list(item.sentence.word_starts), end=item.phrase.end)
+                   for item in singing.plan_song(fakes.SCORE, stated, "scylla", "en_us", pad=fakes.PAD).phrases]
+    stated_song = singing.sing(stated, fakes.SCORE, "scylla", "en_us", seed=5, pad=fakes.PAD)
     rap_row, _ = engine.speech_style("rap")
     stream_records = records_from_text("wow wow wow. bob wow.", voice="scylla", language=None)
     plan = plan_records(stream_records, resolve_language=lambda voice, language: "en_us", nonverbal_spellings=True)
     stream_frames = [event.metadata["latent_frames"] for event in synthesize_plan_stream(engine, plan, StreamOptions(steps=1, seed=3))
                      if event.type == "audio_chunk"]
     return dict(blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
-                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, syllable_timing=syllable_timing, pitch_graph=pitch_graph,
+                rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, syllable_timing=syllable_timing, pitch_graph=pitch_graph, stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
                 stream=dict(records=stream_records, frames=stream_frames))
 
 

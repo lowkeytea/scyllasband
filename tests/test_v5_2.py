@@ -15,8 +15,8 @@ from scyllasband.contract import (BundleError, CONTOUR_INPUT, GRAPH_CONTRACT_V5_
 from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
-from scyllasband.singing import (PHRASE_ROOM_SECONDS, Note, Word, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
-                                 singing_styles)
+from scyllasband.singing import (Note, Word, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
+                                 singing_styles, sung_rules)
 from scyllasband.streaming import StreamOptions, synthesize_plan_stream
 from test_runtime import _FakeGraphs
 from test_v5 import IDENTITY, PAD, SCORE, _calls, _v5_bundle, _v5_engine
@@ -29,7 +29,11 @@ DELIVERY_MODES = dict(enabled=True, input="delivery_mode_id", duration_input="st
                       aliases=dict(pop="sung", ballad="sung", rock="sung"), duration_styles_trained=["spoken", "rap"],
                       pitch_styles_trained=["spoken", "rap"], controls_absent=dict(styles=["rap"]),
                       singing=dict(modes=["sung"], decoder="pulse", guidance=1.0, guidance_enabled=False, guidance_steps="none",
-                                   sampler="heun", steps=2, register_floor=None))
+                                   sampler="heun", steps=2, register_floor=None, timing=dict(syllable_per_note=True),
+                                   phrase_room=dict(to_next_phrase=True, last_phrase_seconds=0.45),
+                                   phrase_fade=dict(fade_seconds=0.03, silent_tail_seconds=0.01),
+                                   gap_marks=dict(token="<nonverbal>", min_frames=15, after_first_word=True),
+                                   diction=dict(substitute={"ɾ": "t"})))
 DECODERS = dict(pulse=dict(component="vocoder", default=True, inputs=list(VOCODER_INPUTS_V5_2), samples_per_frame=HOP,
                            output_samples="latent_frames * 512",
                            f0=dict(speech=dict(reference_hz=100.0, scale=6.0, center=10.0),
@@ -392,7 +396,7 @@ class SingingV52Test(unittest.TestCase):
 
     def test_phrases_run_on_to_the_next_and_long_rests_are_marked(self):
         phones, durations, starts = mark_sounded_rests(["<sil>", "a", "<sil>", "b", "<sil>", "o", "<sil>"], [20, 3, 15, 2, 14, 4, 30], [3, 5],
-                                                       "<nonverbal>")
+                                                       "<nonverbal>", 15)
         # The leading silence and the short rest stay bare; the marks take no frames, and the word starts move with them.
         self.assertEqual(phones, ["<sil>", "a", "<nonverbal>", "<sil>", "b", "<sil>", "o", "<nonverbal>", "<sil>"])
         self.assertEqual((durations, starts), ([20, 3, 0, 15, 2, 14, 4, 0, 30], [4, 6]))
@@ -402,7 +406,7 @@ class SingingV52Test(unittest.TestCase):
         # The first phrase runs to the start of the second; the last one is PHRASE_ROOM_SECONDS longer than before (neither
         # past the bundle's largest bucket, 16 frames here).
         self.assertEqual(first.frames, min(16, int(round((round(last.phrase.start, 4) - round(first.phrase.start, 4)) / frame))))
-        self.assertEqual(last.frames, min(16, old.phrases[1].frames + int(round(PHRASE_ROOM_SECONDS / frame))))
+        self.assertEqual(last.frames, min(16, old.phrases[1].frames + int(round(0.45 / frame))))
         self.assertTrue(first.frames > old.phrases[0].frames and last.frames > old.phrases[1].frames)
         self.assertAlmostEqual(first.phrase.end, first.phrase.start + first.frames * frame)
         self.assertAlmostEqual(new.seconds, last.phrase.start + last.frames * frame)
@@ -416,6 +420,50 @@ class SingingV52Test(unittest.TestCase):
         result = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD)
         self.assertEqual(result.audio.size, int(np.ceil(new.seconds * 24000)))
         self.assertTrue(np.abs(result.audio[-HOP * 2:-HOP]).min() > 0 and result.audio[-200:].max() == 0)
+
+    def test_sung_lines_swap_phones_and_the_bundle_may_state_its_own_rules(self):
+        def swapped(table):
+            def mutate(manifest):
+                manifest["controls"]["delivery_modes"]["singing"]["diction"] = dict(substitute=table)
+            return mutate
+        plain = plan_song(SCORE, _engine(), "scylla", "en_us", pad=PAD)             # its own table names no phone of these lyrics
+        sung = plan_song(SCORE, _engine(mutate=swapped(dict(o="a", w="l"))), "scylla", "en_us", pad=PAD)
+        for before, after in zip(plain.phrases, sung.phrases):
+            self.assertEqual([dict(o="a", w="l").get(p, p) for p in before.sentence.phones], after.sentence.phones)
+            self.assertEqual((before.durations, before.sentence.word_starts), (after.durations, after.sentence.word_starts))
+        self.assertIn("a", sung.phrases[0].sentence.phones)
+        with self.assertRaisesRegex(ValueError, "outside its vocabulary"):
+            plan_song(SCORE, _engine(mutate=swapped(dict(o="zz"))), "scylla", "en_us", pad=PAD)
+        # Speech is not touched by the table.
+        spoken = _stream(_engine(mutate=swapped(dict(o="a", w="l")), **WIDE), "wow wow wow.", seed=1)[0]
+        self.assertIn("o", spoken.metadata["phones"])
+        self.assertEqual(sung_rules(_v5_engine()), {})
+
+        def stated(manifest):
+            manifest["controls"]["delivery_modes"]["singing"].update(
+                timing=dict(syllable_per_note=False), phrase_room=dict(to_next_phrase=False, last_phrase_seconds=0.0),
+                phrase_fade=dict(fade_seconds=0.01, silent_tail_seconds=0.0), gap_marks=dict(token="<nonverbal>", min_frames=1, after_first_word=True),
+                diction=dict(substitute={}))
+        engine = _engine(mutate=stated)
+        rules = sung_rules(engine)
+        self.assertEqual((rules["syllables"], rules["to_next"], rules["last_seconds"], rules["fade"], rules["tail"], rules["mark_frames"], rules["diction"]),
+                         (False, False, 0.0, 0.01, 0.0, 1, {}))
+        stated_plan, old = plan_song(SCORE, engine, "scylla", "en_us", pad=PAD), plan_song(SCORE, _v5_engine(), "scylla", "en_us", pad=PAD)
+        self.assertEqual([p.frames for p in stated_plan.phrases], [p.frames for p in old.phrases])            # no room asked for
+        self.assertTrue(all(p.sentence.phones[-2] == "<nonverbal>" for p in stated_plan.phrases))              # every rest of a frame or more
+        declared = sung_rules(_engine())
+        self.assertEqual((declared["syllables"], declared["room"], declared["to_next"], declared["last_seconds"], declared["fade"], declared["tail"],
+                          declared["mark"], declared["mark_frames"], declared["mark_after_first"], declared["diction"]),
+                         (True, True, True, 0.45, 0.03, 0.01, "<nonverbal>", 15, True, {"ɾ": "t"}))
+
+        # A bundle of the same contract that declares none of the rules plans its phrases as earlier bundles do.
+        def undeclared(manifest):
+            for key in ("timing", "phrase_room", "phrase_fade", "gap_marks", "diction"):
+                del manifest["controls"]["delivery_modes"]["singing"][key]
+        bare = _engine(mutate=undeclared)
+        self.assertEqual(sung_rules(bare), {})
+        for mine, theirs in zip(plan_song(SCORE, bare, "scylla", "en_us", pad=PAD).phrases, old.phrases):
+            self.assertEqual((mine.sentence.phones, mine.durations, mine.phrase.end), (theirs.sentence.phones, theirs.durations, theirs.phrase.end))
 
     def test_a_phrase_is_one_flow_call_per_evaluation_from_the_score_alone(self):
         engine = _engine()

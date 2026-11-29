@@ -120,11 +120,6 @@ struct SongPlan {
     Json to_json(bool with_melody = false) const;
 };
 
-// v5_2 bundles: the last phrase of a song runs this much past its end (the others run on to the next phrase's start), and a
-// silence of at least this many frames after a phrase's first word carries the sounded-pause mark.
-constexpr double kPhraseRoomSeconds = 0.45;
-constexpr int kSoundedRestFrames = 15;
-
 struct PlanSettings {
     bool use_register = true;
     int transpose = 0;

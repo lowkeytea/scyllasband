@@ -286,10 +286,29 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
         singing_.midi_scale = singing.get("melody").get("midi_scale").num(24.0);
         for (const auto& [voice_id, center] : singing.get("voice_midi_center").items()) singing_.voice_center[voice_id] = center.num();
         singing_.v5 = v5_;
-        singing_.syllable_timing = v5_2_;
-        singing_.phrase_room = v5_2_;
-        singing_.rest_mark = v5_2_ ? controls.get("pause_marks").get("token").str() : std::string();
         for (const auto& [alias, style] : modes.get("aliases").items()) singing_.aliases.emplace_back(alias, style.str());
+        if (v5_) {   // the planning rules the bundle declares for its sung phrases
+            singing_.syllable_timing = singing.get("timing").get("syllable_per_note").boolean(false);
+            const Json& room = singing.get("phrase_room");
+            if (room.is_object()) {
+                singing_.phrase_room = true;
+                singing_.to_next_phrase = room.get("to_next_phrase").boolean(false);
+                singing_.last_phrase_seconds = room.get("last_phrase_seconds").num(0.0);
+            }
+            const Json& fade = singing.get("phrase_fade");
+            if (fade.is_object()) {
+                singing_.phrase_fade = true;
+                singing_.fade_seconds = fade.get("fade_seconds").num(0.03);
+                singing_.silent_tail_seconds = fade.get("silent_tail_seconds").num(0.0);
+            }
+            const Json& marks = singing.get("gap_marks");
+            if (marks.is_object()) {
+                singing_.rest_mark = marks.get("token").str();
+                singing_.sounded_rest_frames = static_cast<int>(marks.get("min_frames").integer(1));
+                singing_.mark_after_first_word = marks.get("after_first_word").boolean(true);
+            }
+            for (const auto& [from, to] : singing.get("diction").get("substitute").items()) singing_.diction.emplace_back(from, to.str());
+        }
     }
     auto spoken = singing_.mode_ids.find("spoken");
     spoken_mode_ = spoken == singing_.mode_ids.end() ? 0 : spoken->second;
@@ -325,6 +344,12 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     voice_to_id_ = load_index(asset("voice_index"));
     language_to_id_ = load_index(asset("language_index"));
     bits_ = modifier_bits(phone_to_id_);
+    for (const auto& entry : singing_.diction) {   // sung diction and the gap mark name phones of the vocabulary
+        if (!phone_to_id_.count(entry.second)) throw std::invalid_argument("This bundle's sung diction names phones outside its vocabulary: " + entry.second);
+    }
+    if (!singing_.rest_mark.empty() && !phone_to_id_.count(singing_.rest_mark)) {
+        throw std::invalid_argument("This bundle's gap mark '" + singing_.rest_mark + "' is not in its phone vocabulary");
+    }
     if (v5_) {
         const Json table = Json::parse_file(asset("voice_identity"));
         identity_dim_ = table.get("dim").integer();

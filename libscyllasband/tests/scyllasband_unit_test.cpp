@@ -1630,6 +1630,38 @@ void v5_2_suite(const Json& fixture) {
         expect(!open("sung")->sings_from_pitch_graph(), "a bundle without the pitch graph sings from the score alone");
     }
 
+    // Sung diction and the rules a bundle states itself (singing.diction, timing, phrase_room, phrase_fade, gap_marks).
+    {
+        auto stated = open("sung_stated");
+        stated->set_decoder_noise([](int, uint64_t, bool, int64_t samples, float* out) { std::fill_n(out, samples, 0.0f); });
+        EngineSongFrontend frontend(*stated);
+        PlanSettings settings;
+        settings.pad = 0.02;
+        const Score score = parse_bundle_score(fixture.get("sing").get("score").dump(), stated->singing());
+        const SongPlan plan = plan_song(score, frontend, "scylla", "en_us", settings);
+        bool same = plan.phrases.size() == fixture.get("stated_plan").size();
+        for (std::size_t i = 0; same && i < plan.phrases.size(); ++i) {
+            const Json& want = fixture.get("stated_plan")[i];
+            const std::vector<int>& d = plan.phrases[i].durations;
+            const std::vector<int>& w = plan.phrases[i].sentence.word_starts;
+            same = plan.phrases[i].sentence.phones == strings(want.get("phones")) && std::vector<int64_t>(d.begin(), d.end()) == ints(want.get("durations")) &&
+                   std::vector<int64_t>(w.begin(), w.end()) == ints(want.get("word_starts")) && std::abs(plan.phrases[i].phrase.end - want.get("end").num()) < 1e-9;
+        }
+        SingRequest request;
+        request.voice = "scylla";
+        request.language = "en_us";
+        request.seed = 5;
+        request.plan.pad = 0.02;
+        Json metadata;
+        const std::vector<float> song = sing(*stated, score, request, &metadata);
+        expect(same && static_cast<int64_t>(song.size()) == fixture.get("stated_samples").integer(), "sung diction and the rules a bundle states");
+        auto with_rules = open("default");
+        const SingingControls& declared = with_rules->singing();
+        expect(declared.diction == std::vector<std::pair<std::string, std::string>>{{"ɾ", "t"}} && declared.phrase_room && declared.phrase_fade &&
+                   declared.syllable_timing && declared.rest_mark == "<nonverbal>" && declared.sounded_rest_frames == 15,
+               "the sung rules the bundle declares");
+    }
+
     // Sung phone timing with one syllable per note, against singing.score_durations given the phrase's notes.
     for (const Json& c : fixture.get("syllable_timing").elements()) {
         std::vector<ScoreWord> words;

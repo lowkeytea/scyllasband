@@ -118,10 +118,12 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
         for (const ScoreNote& note : item.phrase.notes) {
             if (!note.rest()) last_note = std::max(last_note, note.end);
         }
-        // A v5_2 phrase keeps its whole length (room for a breath) and only fades out at its end.
+        // Where the bundle declares a phrase fade, the phrase keeps its whole length and only fades out at its end.
         const std::vector<float> decoded = engine.decode(result.latents, result.frames, decode);
-        if (engine.singing().phrase_room) last_note = static_cast<double>(decoded.size()) / sample_rate - kRelease - kLeadGate;
-        const std::vector<float> audio = gate_phrase(decoded, sample_rate, item.phrase.notes.front().start, last_note);
+        const SingingControls& rules = engine.singing();
+        if (rules.phrase_fade) last_note = static_cast<double>(decoded.size()) / sample_rate - kRelease - rules.fade_seconds - rules.silent_tail_seconds;
+        const std::vector<float> audio = gate_phrase(decoded, sample_rate, item.phrase.notes.front().start, last_note,
+                                                     rules.phrase_fade ? rules.fade_seconds : kGateRamp);
         const int64_t offset = starts[static_cast<std::size_t>(item.index)];
         // The part of the phrase on the song's timeline (a lead-in before the song's start is cut).
         const int64_t placed = static_cast<int64_t>(audio.size()) - std::min<int64_t>(std::max<int64_t>(-offset, 0), static_cast<int64_t>(audio.size()));

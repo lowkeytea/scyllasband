@@ -27,13 +27,20 @@ struct SingingControls {
     std::vector<std::pair<std::string, std::string>> aliases;
     bool guidance_stated = false;      // the manifest gives singing.guidance (a v5 bundle must, unless the request does)
     std::string guidance_steps = "all";  // the evaluations guidance runs on: all, first_half (flow time below 0.5) or none
-    // v5_2: a word sung on several notes is timed one syllable per note where its syllables match its notes.
+    // timing.syllable_per_note: a word sung on several notes is timed one syllable per note where its syllables match its notes.
     bool syllable_timing = false;
-    // v5_2: each phrase runs on to the start of the next (the last one phrase_room seconds longer) and fades only at its very
-    // end, and every <sil> of at least sounded_rest_frames after its first word carries `rest_mark` (the bundle's sounded-pause
-    // token, with no frames; empty: no marks).
-    bool phrase_room = false;
-    std::string rest_mark;
+    // The planning rules a bundle declares for its sung phrases (controls.delivery_modes.singing: timing, phrase_room,
+    // phrase_fade, gap_marks, diction; singing.py sung_rules). Each applies only where the bundle states it.
+    bool phrase_room = false;           // phrase_room is declared
+    bool to_next_phrase = false;        // a phrase runs on to the next one's start
+    double last_phrase_seconds = 0.0;   // the last phrase's extra length
+    bool phrase_fade = false;           // phrase_fade is declared: a phrase keeps its length and only fades at its end
+    double fade_seconds = 0.03, silent_tail_seconds = 0.0;
+    std::string rest_mark;              // gap_marks.token; empty: no marks
+    int sounded_rest_frames = 1;
+    bool mark_after_first_word = true;
+    // Sung diction: phones sung in place of others, one for one, in sung lines only.
+    std::vector<std::pair<std::string, std::string>> diction;
     bool guidance_enabled = true;        // false (singing.guidance_enabled): the bundle sings without guidance, one flow call a step
     std::optional<int> register_floor;   // the lowest MIDI note the register may put a song on (singing.register_floor)
     // Whether the preferred decoder must be there (v5, unless controls.decoders marks it "required": false); otherwise a

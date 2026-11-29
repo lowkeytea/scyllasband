@@ -17,7 +17,19 @@ Four graph contracts are accepted:
   input, ``expanded_contour`` (f32 [1, frames, 3]: zeros for speech; for a sung target the pitch contour beside the score,
   or zeros), and the vocoder graphs take ``VOCODER_INPUTS_V5_2``: the latents and their mask, ``f0`` (Hz, one value per
   256-sample block, two per latent frame) and ``noise`` (unit normal, one value per output sample). The runtime prepares
-  ``f0`` as ``controls.decoders.<name>.f0`` states and may apply the bundle's ``controls.creak_rule`` to spoken contours.
+  ``f0`` as ``controls.decoders.<name>.f0`` states. Beside the graphs, such a bundle may declare (each applies only where
+  it is declared):
+
+  - ``controls.delivery_modes.flow_ids`` {style: row}: the rows the flow graph takes, where they differ from ``ids`` (the
+    rows of the duration and pitch graphs); a style listed there alone (the sung row) is the flow's only;
+  - ``controls.creak_rule`` {default, target, min_median_st, sonorant_chars, styles}: unvoiced stretches inside vowels of
+    a spoken pitch contour are shortened before the flow sees it; a request can turn it on or off;
+  - ``controls.edge_silence`` {default, styles, ramp_samples}: in those styles the audio before a request's first
+    sounding phone and after its last one is faded to silence; a request can turn it on or off;
+  - under ``controls.delivery_modes.singing``: ``guidance_enabled`` (false: no guidance), ``pitch_model`` (a pitch graph
+    per bucket that samples the contour of a phrase sung from the score; its inputs, sampler and packing), and the
+    planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks`` and ``diction``
+    (:func:`scyllasband.singing.sung_rules`).
 
 ``CONTRACT_VERSION`` stays ``1.0.0``: it names the manifest layout (assets, components, buckets, controls), which v4 bundles
 keep; what changed is the graph contract, which the manifest declares separately and the runtime reads per bundle. A v3

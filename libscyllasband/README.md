@@ -152,6 +152,17 @@ runtime's bundle; `scyllasband_score_parse` has no runtime and knows the v4 styl
 | `scyllasband_synthesize_records_style_stream` | `scyllasband_synthesize_records_stream` in a speech style of the bundle. |
 | `scyllasband_score_parse_for` | `scyllasband_score_parse` with the singing styles of the runtime's bundle. |
 
+### Bundles under the `..._v5_2` graph contract
+
+A bundle that declares `scyllasband_measured_controls_v5_2` has a decoder that takes pitch and noise
+(`controls.decoders.<name>.inputs`: `latents`, `latent_mask`, `f0`, `noise`) and a flow that takes a contour input. The
+library prepares the decoder's pitch from the contour each target was rendered with, as `controls.decoders.<name>.f0`
+states, and draws its noise from the target's seed. Everything else applies only where the bundle declares it:
+`controls.delivery_modes.flow_ids` (a style's own row on the flow graph), `controls.creak_rule`, `controls.edge_silence`,
+and under `controls.delivery_modes.singing` the keys `guidance_enabled`, `pitch_model` (a pitch graph for singing from
+the score), `timing`, `phrase_room`, `phrase_fade`, `gap_marks` and `diction`. `scyllasband/contract.py` describes each
+key. Bundles under the earlier contracts are read and rendered as before.
+
 ### The creak rule and edge-silence switches (ABI 3.3)
 
 A bundle may declare a creak rule (`controls.creak_rule` in its manifest; `scyllasband_voices_json` then has

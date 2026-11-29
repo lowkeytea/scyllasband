@@ -19,7 +19,8 @@ constexpr double kLeadGate = 0.04, kRelease = 0.25, kGateRamp = 0.03;
 
 // The gated copy of a phrase's audio; `first` and `last` are the first note's start and the last sung note's end, in seconds
 // from the start of the phrase's audio.
-std::vector<float> gate_phrase(const std::vector<float>& audio, int sample_rate, double first, double last);
+// `fade`: the seconds the fade-out takes (kGateRamp unless the bundle states its own).
+std::vector<float> gate_phrase(const std::vector<float>& audio, int sample_rate, double first, double last, double fade = kGateRamp);
 
 class SongTimeline {
 public:
