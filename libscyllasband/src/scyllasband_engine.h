@@ -82,15 +82,26 @@ std::vector<float> sung_block_f0(const std::vector<float>& latent_hz);
 // above `target`, each unvoiced stretch keeps only its last part, its length scaled by target / share (fractions carry to the
 // next stretch); the frames in front of it are flagged voiced, at the mean voicing value of the voiced frames. Pitch values
 // and every other frame are untouched.
+// `statement_ends` (controls.creak_rule.statement_end {skip: "last_stretch", ends}): the frames of the last vowel or sonorant
+// stretch in front of each of these tokens are left as sampled, and the share, the scaling and the stretches are those of
+// the remaining vowel and sonorant frames; the median is still that of all of them. From the end token back, past the
+// <tokens> in front of it, the stretch ends at the last phone of that word (the phones up to the next <token>) that is a
+// vowel or sonorant and has frames, and runs back over the vowel or sonorant phones and the phones of no frames before it,
+// up to the first other phone or <token>.
+// `voices` (controls.creak_rule.applies {by: "voice", voices}): where set, the rule runs for these voices, in place of the
+// median test.
 struct CreakRule {
     bool on_by_default = false;
     double target = 0.1, min_median_st = 7.0;
     std::u32string sonorant_chars;
     std::set<int64_t> rows;  // the style rows it applies to (the spoken row)
+    std::set<std::string> statement_ends;
+    std::optional<std::set<std::string>> voices;
 };
 struct CreakRecord {
     bool measured = false, applied = false;  // measured: the target had voiced vowel or sonorant frames
     double share = 0.0, after = 0.0, median_st = 0.0;
+    int64_t skipped = 0;  // vowel and sonorant frames left out as statement-end stretches
 };
 // A bundle's edge-silence rule (controls.edge_silence): for the styles it names, the audio before a request's first sounding
 // phone and after its last one is faded to silence over `ramp` samples at the speech side.
@@ -127,8 +138,10 @@ double sung_pitch_offset(std::vector<double>& offset, const float* voicing, cons
                          double follow, bool level, double scale, double glide_frames);
 
 // Applies the rule to one sampled contour [2, frames] (pitch line, voicing channel; row-major), before any pitch shift.
+// `applies`: true or false decides the rule in place of the median test (the voice's entry under `rule.voices`).
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
-                       const CreakRule& rule, double scale, double center, double voiced_threshold);
+                       const CreakRule& rule, double scale, double center, double voiced_threshold,
+                       std::optional<bool> applies = std::nullopt);
 
 struct Voice {
     std::string id;
@@ -140,6 +153,10 @@ struct DeliveryTensors {
     float values[5];
     uint8_t present[5];
     double pitch = 0.0;  // semitones added to the predicted pitch before the voice's soft limit
+    // The pace of a style trained without intensity and pace, packed as slot 1 would be, where the bundle takes it as a scale
+    // of the durations (Engine::without_controls); no graph is given it.
+    float style_pace = 0.0f;
+    bool style_pace_set = false;
 };
 
 struct SentenceResult {
@@ -307,6 +324,12 @@ public:
     // The graph inputs and pitch shift for a request: what it leaves out takes the voice's default; `resolved` (optional)
     // receives {intensity, pace, pitch} as used.
     DeliveryTensors delivery_tensors(const std::string& voice, const Delivery& delivery, Json* resolved = nullptr) const;
+    // `delivery` (Engine::delivery_tensors of `voice`) for a style trained without intensity and pace: every slot absent.
+    // Where the bundle takes the pace of such a style as a scale of its durations (controls.delivery.duration_pace_default
+    // {mode: "absent", scale: {per_unit, uncontrolled_styles: true}}) and `pace_given`, the pace is kept for that scale alone and slot 1
+    // holds what it holds without a request.
+    void without_controls(DeliveryTensors& delivery, const std::string& voice, bool pace_given) const;
+    bool style_pace_scales() const { return duration_pace_uncontrolled_; }
     // {"ranges": {control: [low, high]}, "defaults": {voice: {control: value}}, "units": {...}}.
     Json delivery_info() const;
     // Pitch contour [2, frames] -> the flow's melody input [frames, 3] (pitch shifted and soft-limited, voicing, flag).
@@ -380,10 +403,17 @@ private:
     std::vector<float> decode_pitched_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     // The delivery graph inputs for a target: none set when it has fewer than min_spoken_phones spoken phones.
     void target_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
-    // The duration graph's delivery for a target: target_delivery, with the pace slot absent when the pace is 0 and the
-    // bundle declares that (controls.delivery.duration_pace_default {mode: "absent"}).
+    // The duration graph's delivery for a target: target_delivery, with the pace slot absent where the bundle declares that
+    // (controls.delivery.duration_pace_default): when the pace is 0 under mode "absent", at every pace (value 0) where that
+    // mode carries a scale.
     void duration_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
     double pause_scale(const DeliveryTensors& delivery) const;
+    // What the predicted frames of spoken phones are multiplied by: exp(per_unit * pace) under the key's scale (pace as
+    // for pause_scale, whatever the length of the target), 1 otherwise.
+    double speech_scale(const DeliveryTensors& delivery) const;
+    // The pace that scales a target's durations: slot 1 x z_scale where the slot is set, else the pace kept by
+    // without_controls, else 0.
+    double duration_pace(const DeliveryTensors& delivery) const;
     const std::vector<float>& identity(int64_t voice_row) const;  // v5: the voice's fixed identity vector
 
     std::unique_ptr<Backend> backend_;  // declared first: graphs are destroyed before their backend
@@ -413,7 +443,14 @@ private:
     // Delivery (controls.delivery, controls.pace_pauses) and pitch (controls.pitch).
     double z_scale_ = 5.0, z_limit_ = 2.5, pace_pause_per_sd_ = 0.0;
     int min_spoken_phones_ = 4;
-    bool duration_pace_absent_ = false;  // controls.delivery.duration_pace_default: a pace of 0 is absent on the duration graph
+    // controls.delivery.duration_pace_default. "absent": a pace of 0 is absent on the duration graph. With a scale
+    // {per_unit} beside it every pace is, and the frames predicted for speech are multiplied by exp(per_unit * pace).
+    bool duration_pace_absent_ = false, duration_pace_scaled_ = false, duration_pace_uncontrolled_ = false;
+    double duration_pace_per_unit_ = 0.0;
+    // controls.delivery.intensity_scale {default, voices}: the requested intensity is multiplied by the voice's scale on its
+    // way to the graphs.
+    double intensity_scale_default_ = 1.0;
+    std::map<std::string, double> intensity_scales_;
     double ranges_[3][2] = {{-2.0, 2.0}, {-2.0, 2.0}, {-2.0, 2.0}};
     std::map<std::string, std::array<double, 3>> voice_defaults_;
     double pitch_center_ = 10.0, pitch_scale_ = 6.0, melody_center_ = 16.65, melody_scale_ = 24.0, voiced_threshold_ = 0.5, knee_ = 2.0;

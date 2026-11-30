@@ -381,17 +381,18 @@ DeliveryTensors style_delivery(const Engine& engine, const std::string& style, c
     DeliveryTensors delivery = engine.delivery_tensors(chunk.voice, chunk.delivery, resolved);
     if (engine.speech_style(style).second) return delivery;
     std::string given;
+    const bool paced = chunk.delivery.controls[1].has_value() && engine.style_pace_scales();
     for (std::size_t i = 0; i < 2; ++i) {
-        if (chunk.delivery.controls[i]) given += (given.empty() ? "" : " and ") + std::string(kDeliveryControls[i]);
+        if (chunk.delivery.controls[i] && !(i == 1 && paced)) given += (given.empty() ? "" : " and ") + std::string(kDeliveryControls[i]);
     }
     if (!given.empty()) {
         throw std::invalid_argument("Style '" + unicode::encode(unicode::lower(unicode::strip(unicode::decode(style)))) +
                                     "' was trained without intensity and pace; leave " + given + " unset (a pitch shift is fine)");
     }
-    std::fill(std::begin(delivery.present), std::end(delivery.present), uint8_t{0});
+    engine.without_controls(delivery, chunk.voice, paced);
     if (resolved) {
         resolved->set("intensity", Json());
-        resolved->set("pace", Json());
+        if (!paced) resolved->set("pace", Json());
     }
     return delivery;
 }

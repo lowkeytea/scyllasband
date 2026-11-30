@@ -159,7 +159,7 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
              and (engine.edge_default if options.edge_silence is None else options.edge_silence))
     for chain, stream in zip(chains, streams):
         values, present, row, resolved = style_delivery(engine, options.style, chain[0])
-        delivery = (values, present, resolved.get("pitch", 0.0))
+        delivery = (values, present, resolved.get("pitch", 0.0), engine.style_pace(present, resolved.get("pace")))
         if stream.previous is None:   # a new voice or language, or a requested pause: nothing carries over
             tail = None
             contour_tail = None
@@ -220,15 +220,22 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
 
 def style_delivery(engine: Engine, style: str | None, chunk: PlanChunk) -> tuple[np.ndarray, np.ndarray, int, dict[str, Any]]:
     """``Engine.delivery_inputs`` for a chunk spoken in ``style``. A style trained without intensity and pace (rap) gets
-    neither, and a request that sets one is refused; its pitch shift stays."""
+    neither, and a request that sets one is refused; its pitch shift stays. Where the bundle takes the pace of such a
+    style as a scale of its durations (``controls.delivery.duration_pace_default`` whose scale has ``uncontrolled_styles``), a
+    requested pace is accepted and stays in the resolved delivery; the graphs' slots are the same as without it."""
     values, present, row, resolved = engine.delivery_inputs(chunk.voice, chunk.delivery)
     if engine.speech_style(style)[1]:
         return values, present, row, resolved
     given = [name for name in ("intensity", "pace") if (chunk.delivery or {}).get(name) is not None]
+    paced = "pace" in given and engine.duration_pace_uncontrolled
+    if paced:
+        given.remove("pace")
+        values = values.copy()
+        values[0, 1] = engine.delivery_inputs(chunk.voice, None)[0][0, 1]
     if given:
         raise ValueError(f"Style {style!r} was trained without intensity and pace; leave {' and '.join(given)} unset "
                          "(a pitch shift is fine)")
-    return values, np.zeros_like(present), row, dict(resolved, intensity=None, pace=None)
+    return values, np.zeros_like(present), row, dict(resolved, intensity=None, pace=resolved["pace"] if paced else None)
 
 
 def _same_speaker(a: PlanChunk, b: PlanChunk) -> bool:

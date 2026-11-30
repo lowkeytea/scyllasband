@@ -498,7 +498,7 @@ def python_targets(engine, plan, speed: float = 1.0, style: str | None = None):
     for chain in _chains(plan.chunks):
         stream = _ChainStream(engine, chain)
         values, present, row, resolved = style_delivery(engine, style, chain[0])
-        delivery = (values, present, resolved["pitch"])
+        delivery = (values, present, resolved["pitch"], engine.style_pace(present, resolved["pace"]))
         start = 0
         while True:
             end, sentence, durations = _next_target(engine, stream, start, spoken == 0, delivery, speed, row, mode)

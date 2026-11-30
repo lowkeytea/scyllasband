@@ -109,16 +109,34 @@ std::pair<int64_t, int64_t> edge_silence(std::vector<float>& audio, const std::v
 }
 
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
-                       const CreakRule& rule, double scale, double center, double voiced_threshold) {
+                       const CreakRule& rule, double scale, double center, double voiced_threshold, std::optional<bool> applies) {
     const std::size_t T = contour.size() / 2;
-    std::vector<uint8_t> mask;
-    mask.reserve(T);
-    for (std::size_t i = 0; i < phones.size() && i < durations.size(); ++i) {
-        bool sonorant = false;
-        if (phones[i].rfind("<", 0) != 0) {
-            for (char32_t ch : unicode::decode(phones[i])) sonorant = sonorant || rule.sonorant_chars.find(ch) != std::u32string::npos;
+    const std::size_t count = std::min(phones.size(), durations.size());
+    std::vector<uint8_t> sonorant(count, 0), held(count, 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (phones[i].rfind("<", 0) == 0) continue;
+        for (char32_t ch : unicode::decode(phones[i])) sonorant[i] = sonorant[i] || rule.sonorant_chars.find(ch) != std::u32string::npos;
+    }
+    if (!rule.statement_ends.empty()) {
+        auto token = [&](std::ptrdiff_t i) { return phones[static_cast<std::size_t>(i)].rfind("<", 0) == 0; };
+        auto frames = [&](std::ptrdiff_t i) { return durations[static_cast<std::size_t>(i)] > 0; };
+        auto voiced_kind = [&](std::ptrdiff_t i) { return sonorant[static_cast<std::size_t>(i)] != 0; };
+        for (std::size_t end = 0; end < count; ++end) {
+            if (!rule.statement_ends.count(phones[end])) continue;
+            std::ptrdiff_t i = static_cast<std::ptrdiff_t>(end) - 1;
+            while (i >= 0 && token(i)) --i;
+            while (i >= 0 && !token(i) && !(voiced_kind(i) && frames(i))) --i;
+            for (; i >= 0 && !token(i) && (voiced_kind(i) || !frames(i)); --i) held[static_cast<std::size_t>(i)] = sonorant[static_cast<std::size_t>(i)];
         }
-        mask.insert(mask.end(), static_cast<std::size_t>(std::max(durations[i], 0)), sonorant ? 1 : 0);
+    }
+    // `every`: the vowel and sonorant frames; `mask`: those of them the rule covers.
+    std::vector<uint8_t> every, mask;
+    every.reserve(T);
+    mask.reserve(T);
+    for (std::size_t i = 0; i < count; ++i) {
+        const std::size_t length = static_cast<std::size_t>(std::max(durations[i], 0));
+        every.insert(every.end(), length, sonorant[i]);
+        mask.insert(mask.end(), length, sonorant[i] && !held[i] ? 1 : 0);
     }
     if (mask.size() != T) throw std::invalid_argument("creak rule: the phone durations do not cover the contour");
     const float* pitch = contour.data();
@@ -134,10 +152,11 @@ CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::strin
             voicing_sum += static_cast<double>(voicing[t]);
             ++voiced_all;
         }
+        if (every[t] && voiced) voiced_pitch.push_back(pitch[t] * static_cast<float>(scale) + static_cast<float>(center));
+        if (every[t] && !mask[t]) ++record.skipped;
         if (!mask[t]) continue;
         ++masked;
-        if (voiced) voiced_pitch.push_back(pitch[t] * static_cast<float>(scale) + static_cast<float>(center));
-        else ++unvoiced_masked;
+        if (!voiced) ++unvoiced_masked;
     }
     if (masked == 0 || voiced_pitch.empty()) return record;
     std::sort(voiced_pitch.begin(), voiced_pitch.end());
@@ -147,7 +166,7 @@ CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::strin
     record.measured = true;
     record.share = record.after = share;
     record.median_st = median;
-    if (median < rule.min_median_st || share <= rule.target) return record;
+    if ((applies ? !*applies : median < rule.min_median_st) || share <= rule.target) return record;
     const double keep = rule.target / share;
     const float on = static_cast<float>(voicing_sum / static_cast<double>(voiced_all));
     std::vector<uint8_t> flagged(T);
@@ -459,6 +478,17 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
         } else {
             rule.rows.insert(spoken_mode_);
         }
+        const Json& statement_end = creak.get("statement_end");
+        if (statement_end.get("skip").str() == "last_stretch" && statement_end.get("ends").is_array()) {
+            for (const Json& token : statement_end.get("ends").elements()) rule.statement_ends.insert(token.str());
+        }
+        const Json& applies = creak.get("applies");
+        if (applies.get("by").str() == "voice") {
+            rule.voices.emplace();
+            if (applies.get("voices").is_array()) {
+                for (const Json& voice : applies.get("voices").elements()) rule.voices->insert(voice.str());
+            }
+        }
         creak_ = std::move(rule);
     }
     const Json& edges = controls.get("edge_silence");
@@ -495,7 +525,17 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     z_scale_ = delivery.get("z_scale").num(5.0);
     z_limit_ = delivery.get("z_limit").num(2.5);
     min_spoken_phones_ = static_cast<int>(delivery.get("min_spoken_phones").integer(4));
-    duration_pace_absent_ = delivery.get("duration_pace_default").get("mode").str() == "absent";
+    const Json& pace_default = delivery.get("duration_pace_default");
+    duration_pace_absent_ = pace_default.get("mode").str() == "absent";
+    const Json& pace_scale = pace_default.get("scale");
+    duration_pace_scaled_ = duration_pace_absent_ && pace_scale.is_object();
+    duration_pace_per_unit_ = duration_pace_scaled_ ? pace_scale.get("per_unit").num(0.0) : 0.0;
+    duration_pace_uncontrolled_ = duration_pace_scaled_ && pace_scale.get("uncontrolled_styles").boolean(false);
+    const Json& intensity_scale = delivery.get("intensity_scale");
+    intensity_scale_default_ = intensity_scale.get("default").num(1.0);
+    if (intensity_scale.get("voices").is_object()) {
+        for (const auto& [voice_id, scale] : intensity_scale.get("voices").items()) intensity_scales_[voice_id] = scale.num(intensity_scale_default_);
+    }
     for (std::size_t i = 0; i < 3; ++i) {
         const Json& range = delivery.get("ranges").get(kDeliveryControls[i]);
         if (range.size() == 2) {
@@ -868,9 +908,13 @@ DeliveryTensors Engine::delivery_tensors(const std::string& voice_id, const Deli
         const double fallback = found != voice_defaults_.end() ? found->second[i] : 0.0;
         value[i] = delivery.controls[i] ? std::min(std::max(*delivery.controls[i], ranges_[i][0]), ranges_[i][1]) : fallback;
     }
+    // The intensity slot holds the intensity times the voice's scale (controls.delivery.intensity_scale); `resolved` keeps
+    // the request's own values.
+    auto scaled = intensity_scales_.find(voice_id);
+    const double graph[2] = {value[0] * (scaled != intensity_scales_.end() ? scaled->second : intensity_scale_default_), value[1]};
     DeliveryTensors out{};
     for (std::size_t i = 0; i < 2; ++i) {
-        out.values[i] = static_cast<float>(std::min(std::max(value[i], -z_limit_), z_limit_) / z_scale_);
+        out.values[i] = static_cast<float>(std::min(std::max(graph[i], -z_limit_), z_limit_) / z_scale_);
         out.present[i] = 1;
     }
     out.pitch = value[2];
@@ -912,12 +956,34 @@ void Engine::target_delivery(const std::vector<std::string>& phones, const Deliv
 
 void Engine::duration_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const {
     target_delivery(phones, delivery, values, present);
-    if (duration_pace_absent_ && present[1] && values[1] == 0.0f) present[1] = 0;
+    if (duration_pace_scaled_) {
+        values[1] = 0.0f;
+        present[1] = 0;
+    } else if (duration_pace_absent_ && present[1] && values[1] == 0.0f) {
+        present[1] = 0;
+    }
+}
+
+void Engine::without_controls(DeliveryTensors& delivery, const std::string& voice, bool pace_given) const {
+    std::fill(std::begin(delivery.present), std::end(delivery.present), uint8_t{0});
+    if (!duration_pace_uncontrolled_ || !pace_given) return;
+    delivery.style_pace = delivery.values[1];
+    delivery.style_pace_set = true;
+    delivery.values[1] = delivery_tensors(voice, Delivery{}).values[1];
+}
+
+double Engine::duration_pace(const DeliveryTensors& delivery) const {
+    if (delivery.present[1]) return static_cast<double>(delivery.values[1]) * z_scale_;
+    return delivery.style_pace_set ? static_cast<double>(delivery.style_pace) * z_scale_ : 0.0;
 }
 
 double Engine::pause_scale(const DeliveryTensors& delivery) const {
-    const double pace = delivery.present[1] ? static_cast<double>(delivery.values[1]) * z_scale_ : 0.0;
-    return std::exp(pace_pause_per_sd_ * pace);
+    return std::exp(pace_pause_per_sd_ * duration_pace(delivery));
+}
+
+double Engine::speech_scale(const DeliveryTensors& delivery) const {
+    if (!duration_pace_scaled_) return 1.0;
+    return std::exp(duration_pace_per_unit_ * duration_pace(delivery));
 }
 
 std::vector<float> Engine::melody(const std::vector<float>& contour, int64_t frames, const std::string& voice, double shift) const {
@@ -1112,7 +1178,7 @@ std::vector<int> Engine::durations(const Sentence& sentence, int64_t voice, int6
     std::vector<float> predicted(frames.values.begin() + static_cast<std::ptrdiff_t>(offset),
                                  frames.values.begin() + static_cast<std::ptrdiff_t>(offset + target.size()));
     std::vector<int> out = frames_to_durations(predicted, sentence.phones, 1.0 / speed, pause_scale(delivery), sentence.min_pauses,
-                                               kTightDashPauseSeconds * sample_rate_ / latent_hop_);
+                                               kTightDashPauseSeconds * sample_rate_ / latent_hop_, speech_scale(delivery));
     return v5_ ? opening_minimums(sentence.phones, out, sentence.sentence_starts) : out;
 }
 
@@ -1290,7 +1356,8 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
     std::vector<float> contour(2 * L);
     for (std::size_t r = 0; r < 2; ++r) std::copy_n(c.begin() + static_cast<std::ptrdiff_t>(r * F), L, contour.begin() + static_cast<std::ptrdiff_t>(r * L));
     if (creak_ && creak_->rows.count(mode_id) && request.creak_rule.value_or(creak_->on_by_default)) {
-        creak = creak_trim(contour, sentence.phones, durations, *creak_, pitch_scale_, pitch_center_, voiced_threshold_);
+        creak = creak_trim(contour, sentence.phones, durations, *creak_, pitch_scale_, pitch_center_, voiced_threshold_,
+                           creak_->voices ? std::optional<bool>(creak_->voices->count(voice) != 0) : std::nullopt);
     }
     std::vector<float> melody_values = melody(contour, length, voice, delivery.pitch);
     if (takes_pitch_) latent_pitch = speech_pitch(contour, length, voice, delivery.pitch);
@@ -1428,6 +1495,7 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
         record.set("share", creak->measured ? Json(rounded(creak->share, 1000.0)) : Json());
         record.set("after", creak->measured ? Json(rounded(creak->after, 1000.0)) : Json());
         record.set("median_st", creak->measured ? Json(rounded(creak->median_st, 100.0)) : Json());
+        if (!creak_->statement_ends.empty()) record.set("skipped", Json(creak->skipped));
         metadata.set("creak_rule", record);
     }
     result.metadata = std::move(metadata);

@@ -43,15 +43,15 @@ def is_punctuation_pause_phone(phone: str) -> bool:
 
 
 def frames_to_durations(values: Sequence[float], phones: Sequence[str], *, scale: float = 1.0, pause_scale: float = 1.0,
-                        min_pauses: Sequence[int] = (), min_pause_frames: float = 0.0) -> list[int]:
+                        min_pauses: Sequence[int] = (), min_pause_frames: float = 0.0, speech_scale: float = 1.0) -> list[int]:
     """Rounded frames: punctuation and modifiers 0; ``<sil>`` may be 0; every other phone at least 1. ``pause_scale``
-    multiplies ``<sil>`` frames on top of ``scale`` (pace moves pauses with the words). The ``<sil>`` at each index in
-    ``min_pauses`` lasts at least ``min_pause_frames`` x ``scale`` frames."""
+    multiplies ``<sil>`` frames on top of ``scale`` (pace moves pauses with the words), ``speech_scale`` the frames of
+    every other phone. The ``<sil>`` at each index in ``min_pauses`` lasts at least ``min_pause_frames`` x ``scale`` frames."""
     durations = []
     floored = set(min_pauses)
     floor = int(round(max(0.0, float(min_pause_frames)) * float(scale)))
     for index, (value, phone) in enumerate(zip(values, phones)):
-        factor = float(scale) * (float(pause_scale) if phone == SILENCE else 1.0)
+        factor = float(scale) * (float(pause_scale) if phone == SILENCE else float(speech_scale))
         frames = int(round(max(0.0, float(value)) * factor))
         if phone == SILENCE:
             if index in floored:

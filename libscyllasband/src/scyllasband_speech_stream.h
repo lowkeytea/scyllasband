@@ -32,7 +32,9 @@ Json synthesize_stream(Engine& engine, const SynthesisOptions& options, const st
                        const ChunkNoiseFn& chunk_noise = nullptr);
 
 // Engine::delivery_tensors for a chunk spoken in `style`. A style trained without intensity and pace (rap) gets neither, and
-// a request that sets one is refused; its pitch shift stays. `resolved` (optional) receives {intensity, pace, pitch} as used.
+// a request that sets one is refused; its pitch shift stays. Where the bundle takes the pace of such a style as a scale of its
+// durations (Engine::without_controls), a requested pace is accepted. `resolved` (optional) receives {intensity, pace, pitch}
+// as used.
 DeliveryTensors style_delivery(const Engine& engine, const std::string& style, const PlanChunk& chunk, Json* resolved = nullptr);
 
 // Joins the targets of a passage for a decoder that takes pitch and noise (streaming.py JoinBlend). Such a decoder renders the

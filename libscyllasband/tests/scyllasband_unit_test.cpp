@@ -23,6 +23,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 using namespace scyllasband;
@@ -187,7 +188,8 @@ void unicode_suite(const Json& fixture) {
 // frames * 512 - 256 samples of 0.1.
 // What the fake graphs were called with: the component, the style row (the duration graph's style_id, the pitch and flow
 // graphs' delivery_mode_id; -1 where the graph has no such input), whether intensity or pace was set, the identity vector's
-// first value (v5), whether the pace slot was set, and for flow calls whether the melody was all zero and the time.
+// first value (v5), whether the pace slot was set, the intensity and pace slots' values, and for flow calls whether the melody
+// was all zero and the time.
 struct FakeCall {
     std::string name;
     int64_t mode = -1;
@@ -195,6 +197,7 @@ struct FakeCall {
     float time = 0.0f;
     bool present = false;
     bool pace_present = false;
+    float intensity = 0.0f, pace = 0.0f;
     float identity = 0.0f;
     bool contour_zero = false;  // v5_2 flow calls: the contour input was all zero
     std::vector<float> f0;      // decoder calls that take pitch: the block pitch fed
@@ -221,6 +224,8 @@ public:
                 const uint8_t* set = static_cast<const uint8_t*>(inputs[6].data);
                 call.present = std::any_of(set, set + 5, [](uint8_t value) { return value != 0; });
                 call.pace_present = set[1] != 0;
+                call.intensity = static_cast<const float*>(inputs[5].data)[0];
+                call.pace = static_cast<const float*>(inputs[5].data)[1];
                 const std::size_t v5 = plain + (pitch ? 4 : 2);
                 const bool with_contour = flow && inputs.size() == v5 + 1;   // v5_2: the sung contour follows the style row
                 if (inputs.size() == v5 || with_contour) call.identity = *static_cast<const float*>(inputs[v5 - 2].data);
@@ -1613,6 +1618,276 @@ void v5_2_suite(const Json& fixture) {
         expect(zero[0] == 0 && zero[1] > 0 && zero[2] > 0 && zero[3] == 0, "a pace of 0 is absent on the duration graph alone where the bundle declares it");
         expect(half[0] > 0 && half[1] == 0 && half[2] > 0 && half[3] == 0, "another pace reaches every graph");
         expect(plain[0] > 0 && plain[1] == 0 && plain[2] > 0 && plain[3] == 0, "a bundle that declares nothing sends a pace of 0 as set");
+    }
+
+    // What a bundle may declare beside these (tests/test_runtime.py and tests/test_v5_2.py hold the same cases).
+    auto declared = [&](const std::function<void(Json&)>& change) {
+        Json content = files.get("default");
+        Json manifest = content.get("manifest.json"), controls = manifest.get("controls");
+        change(controls);
+        manifest.set("controls", controls);
+        content.set("manifest.json", manifest);
+        return content;
+    };
+    auto within = [](Json& controls, const std::string& block, const std::string& key, const std::string& value) {
+        Json inner = controls.get(block);
+        inner.set(key, Json::parse(value));
+        controls.set(block, inner);
+    };
+    // Pace as a scale of the predicted speech frames (controls.delivery.duration_pace_default {mode: "absent", scale}): the
+    // duration graph never takes the pace, the frames of speech are multiplied by exp(per_unit * pace) and those of pauses
+    // by the bundle's pause rule.
+    {
+        const Json content = declared([&](Json& controls) {
+            within(controls, "delivery", "duration_pace_default", R"({"mode": "absent", "scale": {"per_unit": -0.079}})");
+            controls.set("pace_pauses", Json::parse(R"({"phone": "<sil>", "per_sd": -0.13})"));
+        });
+        const Json plain_content = declared([&](Json& controls) { controls.set("pace_pauses", Json::parse(R"({"phone": "<sil>", "per_sd": -0.13})")); });
+        const FakeBundle bundle(content), plain_bundle(plain_content);
+        Sentence longer, shorter;
+        longer.phones = {"<sil>", "a", "ˈ", "b", "a", "b", "<end_stmt>", "<sil>"};
+        shorter.phones = {"<sil>", "a", "b", "<end_stmt>", "<sil>"};
+        struct Case {
+            const char* delivery;
+            int speech, pause;
+        };
+        bool frames = true, slots = true;
+        for (const Case& c : {Case{nullptr, 10, 10}, Case{"intensity=1,pace=0", 10, 10}, Case{"intensity=1,pace=2", 9, 8}, Case{"intensity=1,pace=1", 9, 9},
+                              Case{"intensity=1,pace=-1", 11, 11}, Case{"intensity=1,pace=-2", 12, 13}, Case{"intensity=1,pace=9", 9, 8}}) {
+            std::vector<FakeCall> log;
+            auto scaled = fake_engine(bundle, content, &log, 10.0f);
+            const DeliveryTensors delivery = scaled->delivery_tensors("scylla", Delivery::parse(c.delivery));
+            frames = frames && scaled->durations(longer, 0, 0, delivery, 1.0) == std::vector<int>{c.pause, c.speech, 0, c.speech, c.speech, c.speech, 0, c.pause} &&
+                     scaled->durations(shorter, 0, 0, delivery, 1.0) == std::vector<int>{c.pause, c.speech, c.speech, 0, c.pause};
+            for (const FakeCall& call : log) slots = slots && call.name == "duration_predictor" && !call.pace_present && call.pace == 0.0f;
+            slots = slots && log.size() == 2 && log[0].present && log[0].intensity == delivery.values[0] && !log[1].present;
+        }
+        expect(frames, "pace scales the predicted frames of speech where the bundle declares it");
+        expect(slots, "and the duration graph takes the pace slot as absent at every pace");
+        const DeliveryTensors fast = fake_engine(bundle, content)->delivery_tensors("scylla", Delivery::parse("pace=2"));
+        expect(fake_engine(bundle, content, nullptr, 1.0f)->durations(shorter, 0, 0, fast, 1.0) == std::vector<int>{1, 1, 1, 0, 1} &&
+                   fake_engine(bundle, content, nullptr, 10.0f)->durations(shorter, 0, 0, fast, 2.0) == std::vector<int>{4, 4, 4, 0, 4},
+               "a scaled phone keeps one frame, and the speed multiplies on top");
+        expect(fake_engine(plain_bundle, plain_content, nullptr, 10.0f)->durations(shorter, 0, 0, fast, 1.0) == std::vector<int>{8, 10, 10, 0, 8},
+               "a bundle that declares nothing leaves the predicted frames of speech as they are");
+        // Through the streaming loop the pitch and flow graphs take the pace as given.
+        Json paced = fixture.get("stream").get("records");
+        for (Json& record : paced.elements()) record.set("pace", Json(0.5));
+        std::vector<FakeCall> log;
+        auto spoken = fake_engine(bundle, content, &log);
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 3;
+        synthesize_plan_stream(*spoken, plan_records(*spoken, paced), options, [](const StreamEvent&) { return true; });
+        int durations = 0, others = 0;
+        bool as_given = true;
+        for (const FakeCall& call : log) {
+            const bool duration = call.name == "duration_predictor";
+            if (!duration && call.name.rfind("vector_estimator", 0) != 0 && call.name.rfind("pitch_estimator", 0) != 0) continue;
+            if (!call.present) continue;
+            ++(duration ? durations : others);
+            as_given = as_given && call.pace_present == !duration && call.pace == (duration ? 0.0f : 0.1f);
+        }
+        expect(durations > 0 && others > 0 && as_given, "the pitch and flow graphs take the pace as given");
+
+        // A style trained without intensity and pace: with "uncontrolled_styles" its pace is that scale alone, and the
+        // graphs are fed as without it.
+        const Json rap_content = declared([&](Json& controls) {
+            within(controls, "delivery", "duration_pace_default", R"({"mode": "absent", "scale": {"per_unit": -0.079, "uncontrolled_styles": true}})");
+            controls.set("pace_pauses", Json::parse(R"({"phone": "<sil>", "per_sd": -0.13})"));
+        });
+        const FakeBundle rap_bundle(rap_content);
+        auto rap = fake_engine(rap_bundle, rap_content, nullptr, 10.0f);
+        const int64_t row = rap->speech_style("rap").first;
+        PlanChunk chunk;
+        chunk.voice = "scylla";
+        struct Pace {
+            const char* delivery;
+            int speech, pause;
+        };
+        bool scaled_rap = true;
+        for (const Pace& c : {Pace{nullptr, 10, 10}, Pace{"pace=0", 10, 10}, Pace{"pace=2,pitch=1", 9, 8}, Pace{"pace=1", 9, 9}, Pace{"pace=-1", 11, 11},
+                              Pace{"pace=-2", 12, 13}}) {
+            chunk.delivery = Delivery::parse(c.delivery);
+            Json resolved;
+            const DeliveryTensors delivery = style_delivery(*rap, "rap", chunk, &resolved);
+            const DeliveryTensors unset = rap->delivery_tensors("scylla", Delivery{});
+            scaled_rap = scaled_rap && rap->durations(shorter, 0, 0, delivery, 1.0, row) == std::vector<int>{c.pause, c.speech, c.speech, 0, c.pause} &&
+                         !std::any_of(delivery.present, delivery.present + 5, [](uint8_t v) { return v != 0; }) && delivery.values[1] == unset.values[1] &&
+                         resolved.get("intensity").is_null() && resolved.get("pace").is_null() == (c.delivery == nullptr);
+        }
+        expect(scaled_rap, "the pace of a style without controls scales its durations where the bundle declares it");
+        auto refused = [&](Engine& with, const char* delivery) {
+            chunk.delivery = Delivery::parse(delivery);
+            try {
+                style_delivery(with, "rap", chunk);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        expect(refused(*rap, "intensity=1,pace=1") && refused(*fake_engine(bundle, content), "pace=1") && !refused(*rap, "pace=1"),
+               "intensity is refused as before, and a pace where the bundle does not say so");
+        Json rapped = fixture.get("stream").get("records");
+        for (Json& record : rapped.elements()) record.set("pace", Json(0.5));
+        auto feeds = [&](const Json& records) {
+            std::vector<FakeCall> calls;
+            auto spoken_rap = fake_engine(rap_bundle, rap_content, &calls);
+            SynthesisOptions rap_options;
+            rap_options.style = "rap";
+            rap_options.steps = 1;
+            rap_options.seed = 3;
+            synthesize_plan_stream(*spoken_rap, plan_records(*spoken_rap, records), rap_options, [](const StreamEvent&) { return true; });
+            std::vector<std::tuple<std::string, bool, float, float>> out;
+            for (const FakeCall& call : calls) out.emplace_back(call.name, call.present, call.intensity, call.pace);
+            return out;
+        };
+        const auto paced_feeds = feeds(rapped);
+        expect(!paced_feeds.empty() && paced_feeds == feeds(fixture.get("stream").get("records")) &&
+                   std::none_of(paced_feeds.begin(), paced_feeds.end(), [](const auto& call) { return std::get<1>(call); }),
+               "and every graph is fed as without the pace");
+    }
+    // Intensity times the voice's scale on its way to the graphs (controls.delivery.intensity_scale).
+    {
+        struct Case {
+            const char* scales;
+            const char* delivery;
+            double slot, resolved;
+        };
+        bool same = true;
+        for (const Case& c : {Case{R"({"default": 0.5, "voices": {"scylla": 0.25}})", "intensity=2,pace=1", 0.5, 2.0},
+                              Case{R"({"default": 0.5, "voices": {"ink": 0.25}})", "intensity=2,pace=1", 1.0, 2.0},
+                              Case{R"({"voices": {"ink": 0.25}})", "intensity=2,pace=1", 2.0, 2.0},
+                              Case{R"({"default": 0.5})", "intensity=-9", -1.0, -2.0}, Case{R"({"default": 3.0})", "intensity=2", 2.5, 2.0},
+                              Case{R"({"default": 0.5})", nullptr, 0.0, 0.0}, Case{nullptr, "intensity=2", 2.0, 2.0}}) {
+            const Json content = declared([&](Json& controls) {
+                if (c.scales) within(controls, "delivery", "intensity_scale", c.scales);
+            });
+            const FakeBundle bundle(content);
+            auto scaled = fake_engine(bundle, content);
+            Json resolved;
+            const DeliveryTensors delivery = scaled->delivery_tensors("scylla", Delivery::parse(c.delivery), &resolved);
+            same = same && delivery.values[0] == static_cast<float>(c.slot / 5.0) && delivery.present[0] && delivery.present[1] &&
+                   resolved.get("intensity").num(-1.0) == c.resolved && scaled->delivery_info().get("ranges").get("intensity")[1].num() == 2.0;
+        }
+        expect(same, "intensity reaches the graphs times the voice's scale, and requests keep their own units");
+        const Json content = declared([&](Json& controls) { within(controls, "delivery", "intensity_scale", R"({"default": 0.5})"); });
+        const FakeBundle bundle(content);
+        Json intense = fixture.get("stream").get("records");
+        for (Json& record : intense.elements()) record.set("intensity", Json(2.0));
+        std::vector<FakeCall> log;
+        auto spoken = fake_engine(bundle, content, &log);
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 3;
+        synthesize_plan_stream(*spoken, plan_records(*spoken, intense), options, [](const StreamEvent&) { return true; });
+        std::set<std::string> kinds;
+        bool every = true;
+        for (const FakeCall& call : log) {
+            if (call.name != "duration_predictor" && call.name.rfind("vector_estimator", 0) != 0 && call.name.rfind("pitch_estimator", 0) != 0) continue;
+            kinds.insert(call.name.substr(0, call.name.find('_')));
+            every = every && call.intensity == 0.2f;
+        }
+        expect(every && kinds == std::set<std::string>({"duration", "pitch", "vector"}), "every graph that takes intensity takes the scaled value");
+    }
+    // The creak rule with the last stretch before a statement end left as sampled (controls.creak_rule.statement_end) and
+    // decided by a list of voices (controls.creak_rule.applies).
+    {
+        CreakRule rule;
+        rule.target = 0.2;
+        rule.sonorant_chars = unicode::decode("aolw");
+        const std::vector<std::string> phones = {"<sil>", "a", "b", "<sil>", "l", "ˈ", "a", "<x>", "<end_stmt>", "<sil>",
+                                                 "o", "l", "<sil>", "b", "a", "l", "b", "<end_exclaim>"};
+        const std::vector<int> durations = {2, 4, 1, 0, 2, 0, 4, 0, 0, 2, 4, 2, 1, 1, 4, 2, 1, 0};
+        std::vector<float> sampled(2 * 30, 1.0f);
+        std::fill_n(sampled.begin(), 30, 0.5f);
+        for (int t : {2, 3, 4, 7, 9, 10, 11, 16, 17, 18, 19, 24, 25, 27}) sampled[30 + static_cast<std::size_t>(t)] = -1.0f;
+        auto flags = [&](const CreakRule& with, CreakRecord* record) {
+            std::vector<float> contour = sampled;
+            *record = creak_trim(contour, phones, durations, with, 6.0, 10.0, 0.5);
+            std::vector<int> unvoiced;
+            for (int t = 0; t < 30; ++t) {
+                if (!(contour[30 + static_cast<std::size_t>(t)] > 0.0f)) unvoiced.push_back(t);
+            }
+            return unvoiced;
+        };
+        CreakRecord record;
+        const std::vector<int> whole = flags(rule, &record);
+        expect(record.applied && std::abs(record.share - 14.0 / 22.0) < 1e-12 && record.skipped == 0 &&
+                   std::find(whole.begin(), whole.end(), 9) == whole.end() && std::find(whole.begin(), whole.end(), 24) == whole.end(),
+               "the rule on two sentences as a whole");
+        rule.statement_ends = {"<end_stmt>", "<end_exclaim>"};
+        expect(flags(rule, &record) == std::vector<int>({7, 9, 10, 11, 18, 19, 24, 25, 27}) && record.applied && record.skipped == 12 &&
+                   std::abs(record.share - 0.7) < 1e-12 && std::abs(record.after - 0.2) < 1e-12 && std::abs(record.median_st - 13.0) < 1e-6,
+               "the last stretch before each statement end is left as sampled");
+        rule.statement_ends = {"<end_stmt>"};
+        const std::vector<int> first = flags(rule, &record);
+        expect(record.skipped == 6 && std::find(first.begin(), first.end(), 9) != first.end() && std::find(first.begin(), first.end(), 24) == first.end(),
+               "only the ends the bundle names");
+        rule.statement_ends = {"<end_stmt>", "<end_exclaim>"};
+        std::vector<float> alone = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 1.0f, -1.0f, -1.0f, -1.0f, -1.0f, 1.0f};
+        const std::vector<float> before = alone;
+        record = creak_trim(alone, {"l", "a", "<end_stmt>"}, {2, 4, 0}, rule, 6.0, 10.0, 0.5);
+        expect(alone == before && !record.measured && !record.applied && record.skipped == 6, "a target that is one such stretch has nothing left to measure");
+
+        CreakRule floor;
+        floor.target = 0.25;
+        floor.sonorant_chars = unicode::decode("aolw");
+        auto decided = [&](float line, std::optional<bool> applies, double target) {
+            std::vector<float> contour(20, line);
+            const float voicing[10] = {1, 1, -1, -1, -1, -1, 1, 1, 1, 1};
+            std::copy_n(voicing, 10, contour.begin() + 10);
+            CreakRule with = floor;
+            with.target = target;
+            return creak_trim(contour, {"a"}, {10}, with, 6.0, 10.0, 0.5, applies);
+        };
+        expect(!decided(-1.0f, std::nullopt, 0.25).applied && decided(-1.0f, true, 0.25).applied && std::abs(decided(-1.0f, true, 0.25).after - 0.2) < 1e-12 &&
+                   decided(0.5f, std::nullopt, 0.25).applied && !decided(0.5f, false, 0.25).applied && decided(0.5f, false, 0.25).measured &&
+                   !decided(-1.0f, true, 0.4).applied,
+               "true or false decides the rule in place of the median test");
+
+        // Through the streaming loop: a list of voices in place of the floor, and the record of the frames left out.
+        auto records = [&](const std::string& extra, double floor_st) {
+            const Json content = declared([&](Json& controls) {
+                Json creak = controls.get("creak_rule");
+                creak.set("min_median_st", Json(floor_st));
+                const Json parts = Json::parse(extra);
+                for (const auto& [key, value] : parts.items()) creak.set(key, value);
+                controls.set("creak_rule", creak);
+            });
+            const FakeBundle bundle(content);
+            auto spoken = fake_engine(bundle, content);
+            SynthesisOptions options;
+            options.steps = 1;
+            options.seed = 3;
+            std::vector<Json> out;
+            synthesize_plan_stream(*spoken, plan_records(*spoken, fixture.get("stream").get("records")), options, [&](const StreamEvent& event) {
+                if (event.type == StreamEvent::kAudio) out.push_back(event.metadata.get("creak_rule"));
+                return true;
+            });
+            return out;
+        };
+        auto applied = [](const std::vector<Json>& all) {
+            int count = 0;
+            for (const Json& record : all) count += record.get("applied").boolean() ? 1 : 0;
+            return count;
+        };
+        const std::vector<Json> plain = records("{}", 7.0);
+        const int usual = applied(plain);
+        expect(usual > 0 && applied(records(R"({"applies": {"by": "voice", "voices": ["scylla"]}})", 7.0)) == usual &&
+                   applied(records(R"({"applies": {"by": "voice", "voices": ["ink"]}})", 7.0)) == 0 && applied(records("{}", 99.0)) == 0 &&
+                   applied(records(R"({"applies": {"by": "voice", "voices": ["scylla"]}})", 99.0)) == usual &&
+                   applied(records(R"({"applies": {"by": "other", "voices": []}})", 7.0)) == usual,
+               "the rule runs for the voices the bundle lists");
+        const std::vector<Json> spared = records(R"({"statement_end": {"skip": "last_stretch", "ends": ["<end_stmt>", "<end_exclaim>", "<end_question>"]}})", 7.0);
+        int64_t skipped = 0;
+        bool noted = spared.size() == plain.size() && !plain.empty();
+        for (std::size_t i = 0; noted && i < spared.size(); ++i) {
+            noted = spared[i].has("skipped") && !plain[i].has("skipped");
+            skipped += spared[i].get("skipped").integer();
+        }
+        const std::vector<Json> unread = records(R"({"statement_end": {"skip": "other", "ends": ["<end_stmt>"]}})", 7.0);
+        expect(noted && skipped > 0 && !unread.empty() && !unread.front().has("skipped"), "the creak record counts the frames left out at statement ends");
     }
 
     // The edge-silence rule: the helper against the Python one, and a rap stream whose first and last targets are faded.

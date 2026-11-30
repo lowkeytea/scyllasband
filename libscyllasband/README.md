@@ -162,7 +162,16 @@ states, and draws its noise from the target's seed. Everything else applies only
 and under `controls.delivery_modes.singing` the keys `guidance_enabled`, `pitch_model` (a pitch graph for singing from
 the score), `timing`, `phrase_room`, `phrase_fade`, `gap_marks`, `diction`, `consonant_fit` and `beat_shift`.
 Where a bundle declares `controls.delivery.duration_pace_default` with mode `absent`, a pace of 0 reaches the duration
-graph as an absent pace slot, while the pitch and flow graphs take the delivery unchanged.
+graph as an absent pace slot, while the pitch and flow graphs take the delivery unchanged. Where that key also
+carries a `scale` (`{"per_unit": ...}`), the duration graph takes the pace slot as absent at every pace, and the frames it
+predicts for speech are multiplied by exp(`per_unit` x pace) before rounding; pauses follow `controls.pace_pauses` as
+before. With `"uncontrolled_styles": true` inside `scale`, a request in a style listed under
+`speech_styles_without_controls` may give a pace: it scales that style's durations in the same way and reaches no graph,
+and intensity is still refused. `speed` is a separate factor on every style: the predicted frames are multiplied by
+1 / speed and by the pace's scale together, then rounded.
+Where a bundle declares `controls.delivery.intensity_scale` (`default` and per-voice `voices`), a request's intensity is
+multiplied by the voice's scale on its way to the graphs; the ranges and defaults that `scyllasband_voices_json` reports,
+and the delivery a request gives, keep their own units.
 `scyllasband/contract.py` describes each key. Bundles under the earlier contracts are read and rendered as before.
 
 A decoder that takes pitch and noise can also decode in windows (`controls.decoders.<name>.window`, as for BigVGAN
@@ -186,9 +195,11 @@ then starts with the previous target's held samples and ends before its own, as 
 
 A bundle may declare a creak rule (`controls.creak_rule` in its manifest; `scyllasband_voices_json` then has
 `"creak_rule": {"default": true}`): before a spoken target is rendered, the unvoiced stretches its pitch contour puts
-inside vowels are shortened. `scyllasband_set_creak_rule(runtime, enabled)` turns it on (1) or off (0) for the speech
-requests that start afterwards, or back to the bundle's default (a negative value). A bundle without the rule ignores
-the setting, and so does singing.
+inside vowels are shortened. The rule may carry two optional parts: `statement_end` (`skip: "last_stretch"` and the `ends`
+tokens) leaves the last vowel or sonorant stretch in front of each of those sentence ends as the pitch graph gave it, and
+`applies` (`by: "voice"` and `voices`) runs the rule for the voices listed, in place of its pitch-floor test.
+`scyllasband_set_creak_rule(runtime, enabled)` turns it on (1) or off (0) for the speech requests that start afterwards,
+or back to the bundle's default (a negative value). A bundle without the rule ignores the setting, and so does singing.
 
 A bundle may also declare an edge-silence rule (`controls.edge_silence`; `"edge_silence"` in the voices JSON): in the
 styles it names, the audio before the first sounding phone of a request and after its last one is faded to silence, on

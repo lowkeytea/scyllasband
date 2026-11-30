@@ -14,7 +14,8 @@ import numpy as np
 from scyllasband.cli import build_parser
 from scyllasband.contract import (BundleError, validate_bundle_layout, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
                                   VOCODER_INPUTS_V5_2, validate_bundle_layout, vector_inputs)
-from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0, sung_pitch_offset
+from scyllasband.engine import (Engine, Sentence, creak_trim, edge_silence, speech_block_f0, statement_end_stretch, sung_block_f0,
+                                sung_pitch_offset)
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
 from scyllasband.singing import (Note, Word, beat_shift, consonant_class, consonant_fit, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
@@ -214,6 +215,66 @@ class CreakRuleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "durations"):
             creak_trim(high, phones, [9], **self.RULE)
 
+    def test_the_last_stretch_before_a_statement_end_may_be_left_as_sampled(self):
+        # Two sentences of two words each: "ab la." and "ol bal!"; the last stretches are the a of "la" with its l, and "al".
+        phones = ["<sil>", "a", "b", "<sil>", "l", "ˈ", "a", "<x>", "<end_stmt>", "<sil>", "o", "l", "<sil>", "b", "a", "l", "b", "<end_exclaim>"]
+        durations = [2, 4, 1, 0, 2, 0, 4, 0, 0, 2, 4, 2, 1, 1, 4, 2, 1, 0]
+        sonorant = [False, True, False, False, True, False, True, False, False, False, True, True, False, False, True, True, False, False]
+        ends = ("<end_stmt>", "<end_exclaim>")
+        held = statement_end_stretch(phones, durations, sonorant, ends)
+        self.assertEqual([p for p, h in zip(phones, held) if h], ["l", "a", "a", "l"])
+        self.assertEqual([i for i, h in enumerate(held) if h], [4, 6, 14, 15])
+        self.assertEqual(statement_end_stretch(phones, durations, sonorant, ("<end_exclaim>",)), [i in (14, 15) for i in range(len(phones))])
+        # A last word with no vowel or sonorant holds nothing, and neither does a vowel or sonorant of no frames.
+        self.assertFalse(any(statement_end_stretch(["a", "<sil>", "b", "<end_stmt>"], [3, 0, 2, 0], [True, False, False, False], ends)))
+        self.assertEqual(statement_end_stretch(["a", "b", "l", "a", "b", "<end_stmt>"], [3, 2, 2, 0, 1, 0], [True, False, True, True, False, False], ends),
+                         [False, False, True, False, False, False])
+        total = sum(durations)
+        voicing = np.ones(total, np.float32)
+        voicing[[2, 3, 4]] = -1      # the first a: frames 2 to 5
+        voicing[[7, 9, 10, 11]] = -1  # l (7, 8) and a (9 to 12) of "la"
+        voicing[[16, 17, 18, 19]] = -1   # o (15 to 18) and l (19, 20)
+        voicing[[24, 25, 27]] = -1   # a (23 to 26) and l (27, 28) of "bal"
+        contour = np.stack([np.full(total, 0.5, np.float32), voicing])
+        rule = dict(self.RULE, target=0.2)
+        plain, record = creak_trim(contour, phones, durations, **rule)
+        self.assertEqual((record["share"], record["applied"]), (round(14 / 22, 3), True))
+        self.assertNotIn("skipped", record)
+        self.assertTrue((plain[1][[9, 10, 24]] > 0).all())                # frames of both last stretches are flagged voiced
+        out, record = creak_trim(contour, phones, durations, statement_ends=ends, **rule)
+        # 12 of the 22 vowel and sonorant frames are left out; of the 10 others 7 are flagged (share 0.7), and each stretch
+        # keeps 2 / 7 of its length: the first keeps none and carries 6 / 7, the second keeps 2.
+        self.assertEqual(record, dict(applied=True, share=0.7, after=0.2, median_st=13.0, skipped=12))
+        want = voicing.copy()
+        want[[2, 3, 4, 16, 17]] = 1.0
+        np.testing.assert_array_equal(out[1], want)
+        np.testing.assert_array_equal(out[0], contour[0])
+        # Only the first sentence's end named: the second sentence is treated whole.
+        first, record = creak_trim(contour, phones, durations, statement_ends=("<end_stmt>",), **rule)
+        self.assertEqual(record["skipped"], 6)
+        np.testing.assert_array_equal(first[1][5:13], voicing[5:13])
+        self.assertTrue((first[1][[24]] > 0).all())
+        # A target that is one such stretch has nothing left to measure.
+        alone = np.stack([np.full(6, 0.5, np.float32), np.asarray([1, -1, -1, -1, -1, 1], np.float32)])
+        out, record = creak_trim(alone, ["l", "a", "<end_stmt>"], [2, 4, 0], statement_ends=ends, **rule)
+        self.assertIs(out, alone)
+        self.assertEqual(record, dict(applied=False, share=None, after=None, median_st=None, skipped=6))
+
+    def test_the_rule_may_be_decided_in_place_of_the_median_test(self):
+        phones, durations = ["a"], [10]
+        voicing = np.asarray([1, 1, -1, -1, -1, -1, 1, 1, 1, 1], np.float32)
+        low = np.stack([np.full(10, -1.0, np.float32), voicing])     # under the floor
+        high = np.stack([np.full(10, 0.5, np.float32), voicing])
+        self.assertFalse(creak_trim(low, phones, durations, **self.RULE)[1]["applied"])
+        out, record = creak_trim(low, phones, durations, applies=True, **self.RULE)
+        self.assertEqual((record["applied"], record["share"], record["after"], record["median_st"]), (True, 0.4, 0.2, 4.0))
+        self.assertTrue(creak_trim(high, phones, durations, **self.RULE)[1]["applied"])
+        out, record = creak_trim(high, phones, durations, applies=False, **self.RULE)
+        self.assertIs(out, high)
+        self.assertEqual((record["applied"], record["share"], record["after"]), (False, 0.4, 0.4))
+        # The share still has to be above the target.
+        self.assertFalse(creak_trim(low, phones, durations, applies=True, **dict(self.RULE, target=0.4))[1]["applied"])
+
 
 class SpeechV52Test(unittest.TestCase):
     def test_the_flow_takes_a_zero_contour_and_the_decoder_pitch_and_noise(self):
@@ -367,6 +428,38 @@ class SpeechV52Test(unittest.TestCase):
         self.assertNotIn("creak_rule", _stream(asked, text, seed=1)[0].metadata)
         self.assertTrue(_stream(asked, text, seed=1, creak_rule=True)[0].metadata["creak_rule"]["applied"])
         self.assertNotIn("creak_rule", _stream(_engine(creak=None, **WIDE), text, seed=1, creak_rule=True)[0].metadata)
+
+    def test_a_bundle_may_name_the_voices_of_the_rule_and_spare_statement_ends(self):
+        text = "wow wow wow."
+        plain = _stream(_engine(**WIDE), text, seed=1)[0].metadata["creak_rule"]
+        self.assertTrue(plain["applied"] and "skipped" not in plain)
+        # The fake voice sits above the rule's floor; a list without it turns the rule off, and a list with it turns it on
+        # under a floor the voice does not reach.
+        record = lambda **rule: _stream(_engine(creak=dict(CREAK_RULE, **rule), **WIDE), text, seed=1)[0].metadata["creak_rule"]  # noqa: E731
+        named = lambda voices, **rule: record(applies=dict(by="voice", voices=voices), **rule)  # noqa: E731
+        self.assertEqual(named(["scylla"]), plain)
+        self.assertEqual(named(["ink"]), dict(plain, applied=False, after=plain["share"]))
+        self.assertFalse(record(min_median_st=99.0)["applied"])
+        self.assertTrue(named(["scylla"], min_median_st=99.0)["applied"])
+        self.assertEqual(record(applies=dict(by="other", voices=[])), plain)      # another kind of entry is not read
+        # The last "wow" before a full stop is left as sampled: the flow sees its flags as the pitch graph gave them.
+        text = "wow wow. bob wow."
+        ends = dict(skip="last_stretch", ends=["<end_stmt>", "<end_exclaim>"])
+        spared, whole, off = _engine(creak=dict(CREAK_RULE, statement_end=ends), **WIDE), _engine(**WIDE), _engine(**WIDE)
+        event = _stream(spared, text, seed=1)[1]
+        plain = _stream(whole, text, seed=1)[1].metadata["creak_rule"]
+        _stream(off, text, seed=1, creak_rule=False)
+        phones, durations = event.metadata["phones"], event.metadata["durations"]
+        self.assertEqual(phones[-5:], ["w", "o", "w", "<end_stmt>", "<sil>"])
+        last = list(range(sum(durations[:-5]), sum(durations[:-2])))
+        self.assertEqual(event.metadata["creak_rule"]["skipped"], len(last))
+        voiced, treated, sampled = (_calls(e, "vector_estimator")[1]["expanded_melody"][0, :, 2] for e in (spared, whole, off))
+        np.testing.assert_array_equal(voiced[last], sampled[last])
+        self.assertTrue((voiced >= sampled).all() and (treated >= voiced).all())
+        other = _engine(creak=dict(CREAK_RULE, statement_end=dict(skip="last_stretch", ends=["<end_question>"])), **WIDE)
+        self.assertEqual(_stream(other, text, seed=1)[1].metadata["creak_rule"], dict(plain, skipped=0))
+        unread = _engine(creak=dict(CREAK_RULE, statement_end=dict(skip="other", ends=["<end_stmt>"])), **WIDE)
+        self.assertEqual(_stream(unread, text, seed=1)[1].metadata["creak_rule"], plain)
 
     def test_requests_and_the_command_line_carry_the_switch(self):
         engine = _engine(**WIDE)

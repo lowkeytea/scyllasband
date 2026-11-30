@@ -38,11 +38,11 @@ bool is_pause_mark(const std::string& phone);
 std::vector<std::string> mark_sounded_pauses(const std::vector<std::string>& phones, bool last, const std::string& mark, std::vector<int>& moved);
 
 // Rounded frames (half to even): punctuation and modifiers 0, <sil> may be 0, every other phone at least 1. `pause_scale`
-// multiplies <sil> frames on top of `scale` (pace moves pauses with the words). The <sil> at each index in `min_pauses`
-// lasts at least `min_pause_frames` x `scale` frames.
+// multiplies <sil> frames on top of `scale` (pace moves pauses with the words), `speech_scale` the frames of every other
+// phone. The <sil> at each index in `min_pauses` lasts at least `min_pause_frames` x `scale` frames.
 std::vector<int> frames_to_durations(const std::vector<float>& values, const std::vector<std::string>& phones, double scale,
                                      double pause_scale = 1.0, const std::vector<int>& min_pauses = {},
-                                     double min_pause_frames = 0.0);
+                                     double min_pause_frames = 0.0, double speech_scale = 1.0);
 
 // `durations` with the minimum lengths of an opening "Uh-uh" / "Nuh-uh" (v5): where the first word after a sentence start
 // (`sentence_starts`: the index of the silence in front of each sentence) is that word, with only the silence, an "n" and

@@ -428,7 +428,10 @@ int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime* runtime, const 
         DeliveryTensors delivery = request.get("melody").is_array()
             ? DeliveryTensors{}
             : engine.delivery_tensors(voice, Delivery::parse(request.get("delivery").is_null() ? nullptr : delivery_spec.c_str()));
-        if (!request.get("controlled").boolean(true)) std::fill(std::begin(delivery.present), std::end(delivery.present), uint8_t{0});
+        if (!request.get("controlled").boolean(true)) {
+            const bool paced = !request.get("delivery").is_null() && Delivery::parse(delivery_spec.c_str()).controls[1].has_value();
+            engine.without_controls(delivery, voice, paced);
+        }
         const double speed = request.get("speed").num(1.0);
         Json out{Json::Object{}};
         std::vector<int> forced;

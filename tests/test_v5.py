@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -19,7 +20,7 @@ from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
 from scyllasband.singing import (HOP, SAMPLE_RATE, ScoreError, Word, line_phones, parse_score, phone_durations, plan_song, score_durations,
                                  sing, singing_styles, stressed_pronoun, style_modes, word_layout, word_phones)
-from scyllasband.streaming import StreamOptions, synthesize_plan_stream
+from scyllasband.streaming import StreamOptions, style_delivery, synthesize_plan_stream
 from scyllasband.text_data import TEXT_DATA
 from scyllasband.text_normalizer import nonverbal_spellings
 from test_runtime import PHONE_TO_ID, V4_DECODERS, VOCAB, _FakeGraphs, _fake_bundle, _fake_engine
@@ -225,6 +226,43 @@ class SpeechStyleTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, f"trained without intensity and pace; leave {field} unset"):
                 _stream(engine, records_from_text("ab ab.", voice="scylla", language=None, **{field: 1.0}), style="rap")
         self.assertEqual(engine._fake.calls, [])
+
+    def test_a_bundle_may_take_the_pace_of_rap_as_a_scale_of_its_durations(self):
+        block = dict(z_scale=5.0, z_limit=2.5, min_spoken_phones=1, defaults=dict(scylla=dict(intensity=0.5, pace=-0.5, pitch=0.0)))
+        scaled = dict(mode="absent", scale=dict(per_unit=-0.079))
+        declared = dict(block, duration_pace_default=dict(mode="absent", scale=dict(per_unit=-0.079, uncontrolled_styles=True)))
+        text = "ab ab ab. ab ab."
+        plain = _v5_engine(delivery=declared, **PASSAGE)
+        usual = _stream(plain, records_from_text(text, voice="scylla", language=None), style="rap")
+        feeds = [(c["name"], c["delivery_values"].tolist(), c["delivery_present"].tolist()) for c in plain._fake.calls if "delivery_present" in c]
+        for pace in (2.0, -1.0, 0.0):
+            engine = _v5_engine(delivery=declared, **PASSAGE)
+            events = _stream(engine, records_from_text(text, voice="scylla", language=None, pace=pace, pitch=1.0), style="rap")
+            calls = [c for c in engine._fake.calls if "delivery_present" in c]
+            # Every graph is fed what it is fed without the pace: all slots absent, the values as they were.
+            self.assertEqual([(c["name"], c["delivery_values"].tolist(), c["delivery_present"].tolist()) for c in calls], feeds)
+            self.assertFalse(any(c["delivery_present"].any() for c in calls))
+            self.assertEqual(events[0].metadata["delivery"], dict(intensity=None, pace=pace, pitch=1.0))
+            self.assertEqual([e.metadata["durations"] for e in events], [e.metadata["durations"] for e in usual])   # one frame a phone stays one
+        # The frames: speech x exp(-0.079 * pace), pauses x exp(-0.13 * pace), from the requested pace alone.
+        sentence = Sentence(phones=["<sil>", "a", "b", "<end_stmt>", "<sil>"], word_starts=[])
+        engine = _v5_engine(10.0, delivery=declared, **PASSAGE)
+        for pace, speech, pause in ((None, 10, 10), (0.0, 10, 10), (2.0, 9, 8), (1.0, 9, 9), (-1.0, 11, 11), (-2.0, 12, 13)):
+            record = records_from_text("ab.", voice="scylla", language=None, pace=pace)
+            chunk = plan_records(record, resolve_language=lambda voice, language: "en_us", nonverbal_spellings=True).chunks[0]
+            values, present, _, resolved = style_delivery(engine, "rap", chunk)
+            delivery = (values, present, 0.0, engine.style_pace(present, resolved["pace"]))
+            self.assertEqual(engine.durations(sentence, voice=0, language=0, delivery=delivery, style=9), [pause, speech, speech, 0, pause], pace)
+            # The speed option multiplies on top, before rounding.
+            half_speech, half_pause = (round(5.0 * math.exp(per_unit * (pace or 0.0))) for per_unit in (-0.079, -0.13))
+            self.assertEqual(engine.durations(sentence, voice=0, language=0, delivery=delivery, style=9, speed=2.0),
+                             [half_pause, half_speech, half_speech, 0, half_pause], pace)
+        # Intensity is refused as before, and so is a pace where the bundle does not say so.
+        with self.assertRaisesRegex(ValueError, "trained without intensity and pace; leave intensity unset"):
+            _stream(engine, records_from_text("ab ab.", voice="scylla", language=None, intensity=1.0, pace=1.0), style="rap")
+        for delivery in (block, dict(block, duration_pace_default=scaled), dict(block, duration_pace_default=dict(mode="absent", uncontrolled_styles=True))):
+            with self.assertRaisesRegex(ValueError, "trained without intensity and pace; leave pace unset"):
+                _stream(_v5_engine(delivery=delivery, **PASSAGE), records_from_text("ab ab.", voice="scylla", language=None, pace=1.0), style="rap")
 
     def test_only_trained_styles_can_be_spoken(self):
         engine = _v5_engine()

@@ -23,11 +23,26 @@ Four graph contracts are accepted:
   - ``controls.delivery_modes.flow_ids`` {style: row}: the rows the flow graph takes, where they differ from ``ids`` (the
     rows of the duration and pitch graphs); a style listed there alone (the sung row) is the flow's only;
   - ``controls.creak_rule`` {default, target, min_median_st, sonorant_chars, styles}: unvoiced stretches inside vowels of
-    a spoken pitch contour are shortened before the flow sees it; a request can turn it on or off;
+    a spoken pitch contour are shortened before the flow sees it; a request can turn it on or off. Two optional parts:
+    ``statement_end`` {skip: "last_stretch", ends: [end tokens]}: the frames of the last vowel or sonorant stretch in front
+    of each of those tokens keep their sampled flags, and the rule measures and shortens the remaining vowel and sonorant
+    frames only; ``applies`` {by: "voice", voices: [...]}: the rule runs for the voices listed and for no other, in place
+    of the ``min_median_st`` test;
   - ``controls.edge_silence`` {default, styles, ramp_samples}: in those styles the audio before a request's first
     sounding phone and after its last one is faded to silence; a request can turn it on or off;
   - ``controls.delivery.duration_pace_default`` {mode: "absent"}: when the pace of a request is 0, the duration graph
-    takes the pace slot (delivery slot 1) as absent, value 0; the pitch and flow graphs take the delivery unchanged;
+    takes the pace slot (delivery slot 1) as absent, value 0; the pitch and flow graphs take the delivery unchanged.
+    With ``scale`` {per_unit} beside that mode, the duration graph takes the pace slot as absent at every pace, and the
+    frames it predicts for every phone but ``<sil>`` are multiplied by exp(per_unit x pace) before rounding (a spoken
+    phone keeps at least one frame; pauses follow ``controls.pace_pauses`` as before); the pitch and flow graphs take
+    the delivery unchanged. With ``uncontrolled_styles: true`` inside ``scale``, a request in a style of
+    ``controls_absent.styles`` may give a pace: it is applied as the same scale of the style's durations (speech and
+    pauses) and reaches no graph, whose slots stay absent; intensity is still not taken. The ``speed`` of a request is
+    a separate factor: the predicted frames are multiplied by 1 / speed and by the pace's scale together, then rounded
+    once. A runtime that does not read ``scale`` treats the key as mode "absent" alone;
+  - ``controls.delivery.intensity_scale`` {default, voices: {voice: scale}}: the intensity of a request, after its range
+    and the voice's default, is multiplied by the voice's scale (``default`` for a voice not listed, 1 when that is not
+    given) before it is clipped and packed for the graphs; ranges, defaults and requests keep their own units;
   - under ``controls.delivery_modes.singing``: ``guidance_enabled`` (false: no guidance), ``pitch_model`` (a pitch graph
     per bucket that samples the contour of a phrase sung from the score; its inputs, sampler and packing), and the
     planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks``, ``diction``, ``consonant_fit`` and

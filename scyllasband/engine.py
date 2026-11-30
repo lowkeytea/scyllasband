@@ -36,6 +36,10 @@ turns it into block values when it decodes (:func:`speech_block_f0`, :func:`sung
 context bring their own pitch. Its flow also takes ``expanded_contour`` (zeros for speech), and a bundle may declare a
 creak rule (``controls.creak_rule``, :func:`creak_trim`) that the engine applies to each spoken contour before the flow
 sees it.
+
+A bundle may also declare how a request's intensity and pace reach the graphs (``controls.delivery.intensity_scale``, a
+scale per voice; ``controls.delivery.duration_pace_default``, the pace slot of the duration graph and a scale of its
+frames) and two parts of the creak rule (``statement_end``, ``applies``); :mod:`scyllasband.contract` describes each.
 """
 
 from __future__ import annotations
@@ -215,8 +219,30 @@ def sung_pitch_offset(offset: np.ndarray, voicing: np.ndarray, melody: np.ndarra
     return offset, removed
 
 
+def statement_end_stretch(phones: Sequence[str], durations: Sequence[int], sonorant: Sequence[bool], ends: Sequence[str]) -> list[bool]:
+    """Per phone: whether it belongs to the last vowel or sonorant stretch in front of one of the ``ends`` tokens. From the
+    end token back, past the ``<tokens>`` in front of it, the stretch ends at the last phone of that word (the phones up to
+    the next ``<token>``) that is a vowel or sonorant and has frames, and runs back over the vowel or sonorant phones and
+    the phones of no frames before it, up to the first other phone or ``<token>``. A word with no such phone has none."""
+    held = [False] * len(phones)
+    token = lambda index: str(phones[index]).startswith("<")   # noqa: E731
+    for end, phone in enumerate(phones):
+        if phone not in ends:
+            continue
+        index = end - 1
+        while index >= 0 and token(index):
+            index -= 1
+        while index >= 0 and not token(index) and not (sonorant[index] and int(durations[index]) > 0):
+            index -= 1
+        while index >= 0 and not token(index) and (sonorant[index] or int(durations[index]) <= 0):
+            held[index] = bool(sonorant[index])
+            index -= 1
+    return held
+
+
 def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, target: float, min_median_st: float,
-               sonorant_chars: str, scale: float, center: float, voiced_threshold: float = 0.5) -> tuple[np.ndarray, dict[str, Any]]:
+               sonorant_chars: str, scale: float, center: float, voiced_threshold: float = 0.5,
+               statement_ends: Sequence[str] = (), applies: bool | None = None) -> tuple[np.ndarray, dict[str, Any]]:
     """The creak rule (``controls.creak_rule``) on one sampled pitch contour [2, T] (pitch line, voicing channel), before
     any pitch shift. The flow renders creak where a vowel or sonorant frame is flagged unvoiced, and the share of such
     frames swings from draw to draw. On the frames of phones that hold any of ``sonorant_chars`` (``<tokens>`` excluded):
@@ -225,22 +251,32 @@ def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[i
     to the next stretch); the frames in front of it are flagged voiced, at the mean voicing value of the voiced frames.
     Pitch values and every other frame are untouched, and the rule never adds unvoiced frames.
 
-    Returns (the contour, {applied, share, after, median_st})."""
+    ``statement_ends`` (``controls.creak_rule.statement_end``): the frames of the last vowel or sonorant stretch in front
+    of each of these tokens (:func:`statement_end_stretch`) are left as sampled, and the share, the scaling and the
+    stretches are those of the remaining vowel and sonorant frames; the median is still that of all of them.
+    ``applies`` (``controls.creak_rule.applies``): True or False decides the rule in place of the median test.
+
+    Returns (the contour, {applied, share, after, median_st}; with ``statement_ends`` also skipped, the frames left out)."""
     contour = np.asarray(contour, np.float32)
     total = contour.shape[-1]
     if int(sum(durations)) != total:
         raise ValueError("creak rule: the phone durations do not cover the contour")
     sonorant = [not str(phone).startswith("<") and any(ch in sonorant_chars for ch in str(phone)) for phone in phones]
-    mask = np.repeat(np.asarray(sonorant, bool), np.asarray(durations, np.int64)) if total else np.zeros(0, bool)
+    every = np.repeat(np.asarray(sonorant, bool), np.asarray(durations, np.int64)) if total else np.zeros(0, bool)
+    mask = every
+    record: dict[str, Any] = dict(applied=False, share=None, after=None, median_st=None)
+    if statement_ends:
+        held = statement_end_stretch(phones, durations, sonorant, statement_ends)
+        mask = every & ~np.repeat(np.asarray(held, bool), np.asarray(durations, np.int64)) if total else every
+        record.update(skipped=int(every.sum() - mask.sum()))
     voiced = contour[1] > np.float32(2.0 * voiced_threshold - 1.0)
     unvoiced = ~voiced & mask
-    record: dict[str, Any] = dict(applied=False, share=None, after=None, median_st=None)
-    if not mask.any() or not (voiced & mask).any():
+    if not mask.any() or not (voiced & every).any():
         return contour, record
     share = float(unvoiced[mask].mean())
-    median = float(np.median(contour[0][voiced & mask] * np.float32(scale) + np.float32(center)))
+    median = float(np.median(contour[0][voiced & every] * np.float32(scale) + np.float32(center)))
     record.update(share=round(share, 3), after=round(share, 3), median_st=round(median, 2))
-    if median < float(min_median_st) or share <= float(target):
+    if (median < float(min_median_st) if applies is None else not applies) or share <= float(target):
         return contour, record
     keep = float(target) / share
     out = contour.copy()
@@ -532,6 +568,15 @@ class Engine:
         self.creak_default = bool(self.creak_rule and self.creak_rule.get("default"))
         self.creak_rows = frozenset(int(self.delivery_modes.get(str(style), -1) if str(style) != "spoken" else self.spoken_mode)
                                     for style in (self.creak_rule or {}).get("styles", ("spoken",)))
+        # Optional parts of the rule. statement_end {skip: "last_stretch", ends: [tokens]}: the last vowel or sonorant stretch
+        # in front of each of those tokens is left as sampled. applies {by: "voice", voices: [...]}: the rule runs for those
+        # voices, in place of the median test.
+        end, applies = ((self.creak_rule or {}).get(key) for key in ("statement_end", "applies"))
+        strings = lambda value: tuple(item for item in value if isinstance(item, str)) if isinstance(value, list) else ()   # noqa: E731
+        self.creak_statement_ends: tuple[str, ...] = (strings(end.get("ends"))
+                                                      if isinstance(end, Mapping) and end.get("skip") == "last_stretch" else ())
+        self.creak_voices: frozenset[str] | None = (frozenset(strings(applies.get("voices")))
+                                                    if isinstance(applies, Mapping) and applies.get("by") == "voice" else None)
         assets = self.manifest["assets"]
         vocab = json.loads((self.bundle_dir / assets["phone_vocab"]).read_text(encoding="utf-8"))
         self.phone_to_id: dict[str, int] = {str(k): int(v) for k, v in dict(vocab.get("token_to_id", vocab)).items()}
@@ -542,9 +587,26 @@ class Engine:
         self.min_spoken_phones = int(delivery.get("min_spoken_phones", 4))
         self.control_ranges = {str(k): tuple(v) for k, v in (delivery.get("ranges") or {}).items()}
         self.voice_defaults = {str(k): dict(v) for k, v in (delivery.get("defaults") or {}).items()}
-        # Optional (controls.delivery.duration_pace_default {mode: "absent"}): a pace of 0 reaches the duration graph as an
-        # absent pace slot; the pitch and flow graphs take the delivery as given.
-        self.duration_pace_absent = str((delivery.get("duration_pace_default") or {}).get("mode", "")) == "absent"
+        # Optional (controls.delivery.duration_pace_default). {mode: "absent"}: a pace of 0 reaches the duration graph as an
+        # absent pace slot. With a "scale" {per_unit} beside that mode, the duration graph takes the pace slot as absent at
+        # every pace, and the frames it predicts for speech are multiplied by exp(per_unit * pace). The pitch and flow
+        # graphs take the delivery as given in both. With "uncontrolled_styles": true inside the scale, a style trained
+        # without intensity and pace takes a requested pace as that scale alone (:meth:`style_pace`).
+        pace_default = delivery.get("duration_pace_default")
+        pace_default = pace_default if isinstance(pace_default, Mapping) else {}
+        self.duration_pace_mode = str(pace_default.get("mode", ""))
+        pace_scale = pace_default.get("scale") if self.duration_pace_mode == "absent" else None
+        self.duration_pace_scaled = isinstance(pace_scale, Mapping)
+        self.duration_pace_per_unit = _number(pace_scale.get("per_unit"), 0.0) if self.duration_pace_scaled else 0.0
+        self.duration_pace_uncontrolled = self.duration_pace_scaled and pace_scale.get("uncontrolled_styles") is True
+        # Optional (controls.delivery.intensity_scale {default, voices: {voice: scale}}): the requested intensity is
+        # multiplied by the voice's scale on its way to the graphs; requests, ranges and defaults stay as they are.
+        scales = delivery.get("intensity_scale")
+        scales = scales if isinstance(scales, Mapping) else {}
+        self.intensity_scale_default = _number(scales.get("default"), 1.0)
+        voices = scales.get("voices")
+        self.intensity_scales = ({str(voice): _number(scale, self.intensity_scale_default) for voice, scale in voices.items()}
+                                 if isinstance(voices, Mapping) else {})
         self.pace_pause_per_sd = float((controls.get("pace_pauses") or {}).get("per_sd", 0.0))
         self.pitch = dict(controls["pitch"])
         self.pitch_sampler = str(self.pitch.get("sampler", {}).get("default", "euler")).lower()
@@ -741,13 +803,15 @@ class Engine:
 
     def delivery_inputs(self, voice: str, request: Mapping[str, Any] | str | None) -> tuple[np.ndarray, np.ndarray, int, dict[str, Any]]:
         """(delivery values, present, the voice row, the resolved {intensity, pace, pitch}) for a planned request; whatever the
-        request leaves out takes the voice's default."""
+        request leaves out takes the voice's default. Where the bundle declares ``controls.delivery.intensity_scale``, the
+        intensity slot holds the resolved intensity times the voice's scale; the resolved values are the request's own."""
         from .delivery import delivery_tensors, resolve_delivery, with_defaults
         index = self.voice_index(voice)
         if isinstance(request, Mapping) and request.get("kind") == "style":
             raise ValueError("This model takes intensity, pace and pitch; emotion styles belonged to the v2 models")
         resolved = with_defaults(resolve_delivery(request, self.control_ranges), self.voice_defaults.get(voice))
-        values, present = delivery_tensors(resolved, z_scale=self.z_scale, z_limit=self.z_limit)
+        scale = self.intensity_scales.get(voice, self.intensity_scale_default)
+        values, present = delivery_tensors(dict(resolved, intensity=resolved["intensity"] * scale), z_scale=self.z_scale, z_limit=self.z_limit)
         return values, present, index, resolved
 
     def target_delivery(self, phones: Sequence[str], delivery: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
@@ -758,19 +822,45 @@ class Engine:
         return (values, np.zeros_like(present)) if spoken < self.min_spoken_phones else (values, present)
 
     def duration_delivery(self, phones: Sequence[str], delivery: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
-        """The duration graph's delivery for a target: :meth:`target_delivery`, with the pace slot absent when the pace is 0
-        and the bundle declares that (``controls.delivery.duration_pace_default``)."""
+        """The duration graph's delivery for a target: :meth:`target_delivery`, with the pace slot absent where the bundle
+        declares that (``controls.delivery.duration_pace_default``): when the pace is 0 under mode "absent", at every pace
+        (value 0) where that mode carries a scale."""
         values, present = self.target_delivery(phones, delivery)
-        if self.duration_pace_absent and present[0, 1] and float(values[0, 1]) == 0.0:
+        if self.duration_pace_scaled:
+            values, present = values.copy(), present.copy()
+            values[0, 1], present[0, 1] = 0.0, False
+        elif self.duration_pace_mode == "absent" and present[0, 1] and float(values[0, 1]) == 0.0:
             present = present.copy()
             present[0, 1] = False
         return values, present
 
+    def style_pace(self, present: np.ndarray, pace: float | None) -> np.float32 | None:
+        """The fourth entry of a target's delivery: the pace (packed as the graphs' slot would be) of a style trained
+        without intensity and pace, where the bundle takes it as a scale of the durations
+        (``controls.delivery.duration_pace_default`` whose scale has ``uncontrolled_styles``); None for any other target."""
+        if pace is None or not self.duration_pace_uncontrolled or bool(np.asarray(present, bool)[0, 1]):
+            return None
+        return np.float32(min(max(float(pace), -self.z_limit), self.z_limit) / self.z_scale)
+
+    def _duration_pace(self, delivery: Sequence[Any]) -> float:
+        """The pace that scales a target's durations: graph slot 1 x z_scale where the slot is set, else the pace a style
+        without controls was asked for (the delivery's fourth entry), else 0."""
+        values, present = np.asarray(delivery[0], np.float32), np.asarray(delivery[1], bool)
+        if present[0, 1]:
+            return float(values[0, 1]) * self.z_scale
+        return float(np.float32(delivery[3])) * self.z_scale if len(delivery) > 3 and delivery[3] is not None else 0.0
+
     def pause_scale(self, delivery: Sequence[Any]) -> float:
         """Pause frames move with pace: exp(per_sd * pace), pace in standard deviations (graph slot 1 x z_scale)."""
-        values, present = np.asarray(delivery[0], np.float32), np.asarray(delivery[1], bool)
-        pace = float(values[0, 1]) * self.z_scale if present[0, 1] else 0.0
-        return float(np.exp(self.pace_pause_per_sd * pace))
+        return float(np.exp(self.pace_pause_per_sd * self._duration_pace(delivery)))
+
+    def speech_scale(self, delivery: Sequence[Any]) -> float:
+        """What the predicted frames of spoken phones are multiplied by: exp(per_unit * pace) under
+        the scale of ``controls.delivery.duration_pace_default`` (pace as for :meth:`pause_scale`, whatever the
+        length of the target), 1 otherwise."""
+        if not self.duration_pace_scaled:
+            return 1.0
+        return float(np.exp(self.duration_pace_per_unit * self._duration_pace(delivery)))
 
     def melody(self, contour: np.ndarray, voice: str, shift: float = 0.0) -> np.ndarray:
         """Pitch contour [2, T] -> the flow's melody input [T, 3]: pitch shifted, soft-limited inside the voice's edges, on the
@@ -903,7 +993,8 @@ class Engine:
         offset = int(((segs == 0) & mask).sum())
         durations = frames_to_durations(frames[0, offset:offset + len(target)].tolist(), sentence.phones, scale=1.0 / float(speed),
                                         pause_scale=self.pause_scale(delivery), min_pauses=sentence.min_pauses,
-                                        min_pause_frames=TIGHT_DASH_PAUSE_SECONDS * LATENT_SAMPLE_RATE / LATENT_HOP)
+                                        min_pause_frames=TIGHT_DASH_PAUSE_SECONDS * LATENT_SAMPLE_RATE / LATENT_HOP,
+                                        speech_scale=self.speech_scale(delivery))
         return opening_minimums(sentence.phones, durations, sentence.sentence_starts) if self.v5 else durations
 
     def synthesize_sentence(self, sentence: Sentence, *, voice: str, language: str, delivery: Sequence[Any],
@@ -914,7 +1005,7 @@ class Engine:
                             delivery_mode: int | str | None = None, guidance: float = 1.0, pitch_prefix: np.ndarray | None = None,
                             guidance_until: float | None = None, contour: np.ndarray | None = None,
                             creak_rule: bool | None = None, pitch_follow: float = 1.0, pitch_level: bool = False) -> SentenceResult:
-        """``delivery``: (values, present[, pitch shift in semitones]) from delivery_inputs. ``voice_row``: the duration / flow
+        """``delivery``: (values, present[, pitch shift in semitones[, :meth:`style_pace`]]) from delivery_inputs. ``voice_row``: the duration / flow
         voice row; defaults to the voice index. The pitch predictor draws its noise from ``rng`` before the flow does.
 
         ``melody``: a ready melody input [T, 3] (T = the sum of ``durations``) in the flow's layout, as a score gives it
@@ -1009,7 +1100,9 @@ class Engine:
                 sampled, creak = creak_trim(sampled, sentence.phones, durations, target=float(rule["target"]),
                                             min_median_st=float(rule["min_median_st"]), sonorant_chars=str(rule["sonorant_chars"]),
                                             scale=float(self.pitch["scale"]), center=float(self.pitch["center"]),
-                                            voiced_threshold=float(self.pitch["voiced_threshold"]))
+                                            voiced_threshold=float(self.pitch["voiced_threshold"]),
+                                            statement_ends=self.creak_statement_ends,
+                                            applies=None if self.creak_voices is None else voice in self.creak_voices)
             expanded_melody[0, :length] = self.melody(sampled, voice, shift)
             rendered = self.rendered_contour(sampled, voice)
             if self.f0_rule is not None:
@@ -1286,6 +1379,11 @@ class Engine:
 def _index(path: Path) -> dict[str, int]:
     """Rows of {"id", "index"}."""
     return {str(row["id"]): int(row["index"]) for row in json.loads(path.read_text(encoding="utf-8"))}
+
+
+def _number(value: Any, fallback: float) -> float:
+    """A manifest number as a float; ``fallback`` for anything else."""
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else float(fallback)
 
 
 def _scalar(value: int) -> np.ndarray:
