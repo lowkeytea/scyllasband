@@ -281,7 +281,7 @@ class Native:
         return samples, meta
 
     def _sing_request(self, score: dict, voice: str, *, seed: int | None = None, decoder: str | None = None, transpose: int = 0,
-                      register: bool = True):
+                      register: bool = True, pitch_follow: float = 1.0, pitch_level: bool = False):
         request = SingRequest()   # its size against the library's was checked when the library loaded
         self.lib.scyllasband_sing_request_init(ctypes.byref(request))
         request._score = json.dumps(score).encode()   # keep the bytes alive with the request
@@ -291,6 +291,7 @@ class Native:
         if decoder:
             request.decoder = decoder.encode()
         request.transpose, request.use_register = transpose, 1 if register else 0
+        request.pitch_follow, request.pitch_level = pitch_follow, int(pitch_level)
         return request
 
     def sing_plan(self, score: dict, voice: str, **kwargs) -> dict:

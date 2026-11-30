@@ -1244,7 +1244,8 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
     std::vector<float> sampled_contour;
     if (score_melody && v5_2_ && !sung_contour && !chosen.sung_pitch_estimator.empty()) {
         // Singing from the score: the bundle's pitch graph samples the contour the flow and the decoder are given.
-        sampled_contour = score_contour(chosen, *score_melody, expanded, durations, voice_id, latent_mask, length, pitch_noise);
+        sampled_contour = score_contour(chosen, *score_melody, expanded, durations, voice_id, latent_mask, length, pitch_noise,
+                                        sung->pitch_follow, sung->pitch_level);
         std::copy(sampled_contour.begin(), sampled_contour.end(), expanded_contour.begin());
     }
     const std::vector<float>* decoder_contour = sung_contour ? sung_contour : sampled_contour.empty() ? nullptr : &sampled_contour;
@@ -1487,7 +1488,7 @@ std::vector<float> Engine::decode(const std::vector<float>& latents, int64_t fra
 
 std::vector<float> Engine::score_contour(const Bucket& bucket, const std::vector<float>& melody, const std::vector<int64_t>& expanded_ids,
                                          const std::vector<int>& durations, int64_t voice_id, const std::vector<uint8_t>& latent_mask, int64_t length,
-                                         const std::vector<float>& noise) {
+                                         const std::vector<float>& noise, double follow, bool level) {
     const int64_t frames = bucket.frames;
     const std::size_t F = static_cast<std::size_t>(frames), L = static_cast<std::size_t>(length);
     std::vector<float> padded_melody(F * 3, 0.0f), position(F, 0.0f), x(2 * F, 0.0f), probe(2 * F);
@@ -1530,6 +1531,22 @@ std::vector<float> Engine::score_contour(const Bucket& bucket, const std::vector
         }
     }
     const float scale = static_cast<float>(f0_sung_scale_);
+    if (level || follow != 1.0) {
+        std::vector<float> carried(L, 0.0f);
+        for (std::size_t t = 0; t < L; ++t) {
+            if (melody[t * 3 + 2] > 0.5f) base = melody[t * 3];
+            carried[t] = base;
+        }
+        std::vector<double> offset(x.begin(), x.begin() + static_cast<std::ptrdiff_t>(L));
+        sung_pitch_offset(offset, x.data() + F, melody, carried, follow, level, f0_sung_scale_,
+                          kPitchGlideSeconds * static_cast<double>(sample_rate_) / static_cast<double>(latent_hop_));
+        for (std::size_t t = 0; t < L; ++t) {
+            const bool voiced = x[F + t] > 0.0f && melody[t * 3 + 2] > 0.5f;
+            out[t * 3] = voiced ? static_cast<float>(static_cast<double>(carried[t]) + offset[t] / f0_sung_scale_) : 0.0f;
+            out[t * 3 + 1] = out[t * 3 + 2] = voiced ? 1.0f : 0.0f;
+        }
+        return out;
+    }
     for (std::size_t t = 0; t < L; ++t) {
         const bool sounding = melody[t * 3 + 2] > 0.5f;
         if (sounding) base = melody[t * 3];
@@ -1538,6 +1555,54 @@ std::vector<float> Engine::score_contour(const Bucket& bucket, const std::vector
         out[t * 3 + 1] = out[t * 3 + 2] = voiced ? 1.0f : 0.0f;
     }
     return out;
+}
+
+double sung_pitch_offset(std::vector<double>& offset, const float* voicing, const std::vector<float>& melody, const std::vector<float>& base,
+                         double follow, bool level, double scale, double glide_frames) {
+    const std::size_t L = offset.size();
+    auto sounding = [&](std::size_t t) { return melody[t * 3 + 2] > 0.5f; };
+    double removed = 0.0;
+    if (level && L > 0) {
+        // A note starts where one sounds after a rest, the pitch changes, or the phase inside the note falls back.
+        auto starts = [&](std::size_t t) {
+            return sounding(t) && (t == 0 || !sounding(t - 1) || melody[t * 3] != melody[(t - 1) * 3] || melody[t * 3 + 1] < melody[(t - 1) * 3 + 1]);
+        };
+        std::vector<double> inner, read;
+        for (std::size_t begin = 0; begin < L;) {
+            if (!starts(begin)) {
+                ++begin;
+                continue;
+            }
+            std::size_t end = begin + 1;
+            while (end < L && sounding(end) && !starts(end)) ++end;
+            for (std::size_t t = begin; t < end; ++t) {
+                if (!(voicing[t] > 0.0f)) continue;
+                read.push_back(offset[t]);
+                if (t >= begin + kPitchLevelEdgeFrames && t + kPitchLevelEdgeFrames < end) inner.push_back(offset[t]);
+            }
+            begin = end;
+        }
+        std::vector<double>& chosen = inner.size() >= static_cast<std::size_t>(kPitchLevelMinFrames) ? inner : read;
+        if (chosen.size() >= static_cast<std::size_t>(kPitchLevelMinFrames)) {
+            std::sort(chosen.begin(), chosen.end());
+            const std::size_t middle = chosen.size() / 2;
+            removed = chosen.size() % 2 ? chosen[middle] : (chosen[middle - 1] + chosen[middle]) * 0.5;
+            for (double& value : offset) value -= removed;
+        }
+    }
+    if (follow != 1.0) {
+        for (double& value : offset) value *= follow;
+        const double pi = 3.14159265358979323846;
+        for (std::size_t change = 1; change < L; ++change) {   // frame `change` is the first of the new note
+            if (base[change] == base[change - 1]) continue;
+            const double step = (static_cast<double>(base[change]) - static_cast<double>(base[change - 1])) * scale;
+            for (std::size_t t = 0; t < L; ++t) {
+                const double u = std::clamp((static_cast<double>(t) - (static_cast<double>(change) - 0.5)) / glide_frames + 0.5, 0.0, 1.0);
+                offset[t] += (1.0 - follow) * step * (0.5 - 0.5 * std::cos(pi * u) - (t >= change ? 1.0 : 0.0));
+            }
+        }
+    }
+    return removed;
 }
 
 std::vector<float> Engine::decode_pitched(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec) {

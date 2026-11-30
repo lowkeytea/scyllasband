@@ -1,4 +1,4 @@
-// C ABI for singing (include/scyllasband.h, ABI 3.1.0; scyllasband_score_parse_for: 3.2.0): argument checks, locking and the JSON and audio handed back. Every
+// C ABI for singing (include/scyllasband.h, ABI 3.1.0; scyllasband_score_parse_for: 3.2.0; the request's pitch settings: 3.4.0): argument checks, locking and the JSON and audio handed back. Every
 // rule about what is sung lives in scyllasband_score, scyllasband_song_plan and scyllasband_song_render.
 #include "scyllasband_abi_internal.h"
 
@@ -6,6 +6,7 @@
 #include "scyllasband_song_render.h"
 
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 
 using namespace scyllasband;
@@ -13,9 +14,27 @@ using namespace scyllasband::abi;
 
 namespace {
 
+// The request of ABI 3.1.0 to 3.3.0: the leading fields of ScyllasBandSingRequest. A caller built against that header passes
+// this size, and the fields after `decoder` are then not read.
+struct SingRequestV31 {
+    uint32_t struct_size;
+    const char* score_json;
+    const char* voice_id;
+    const char* language;
+    int32_t transpose, use_register, steps;
+    ScyllasBandSampler sampler;
+    uint64_t seed;
+    int32_t has_seed;
+    float guidance;
+    int32_t has_guidance;
+    const char* decoder;
+};
+static_assert(offsetof(SingRequestV31, decoder) == offsetof(ScyllasBandSingRequest, decoder), "the 3.1.0 fields keep their layout");
+static_assert(sizeof(SingRequestV31) <= offsetof(ScyllasBandSingRequest, pitch_follow), "the 3.4.0 fields follow the 3.1.0 request");
+
 void check_size(const ScyllasBandSingRequest* request) {
     require(request != nullptr, "request is required");
-    require(request->struct_size == sizeof(ScyllasBandSingRequest),
+    require(request->struct_size == sizeof(ScyllasBandSingRequest) || request->struct_size == sizeof(SingRequestV31),
             "request.struct_size does not match this library's ScyllasBandSingRequest: initialize requests with scyllasband_sing_request_init");
 }
 
@@ -41,6 +60,11 @@ SingRequest sing_request_from(const ScyllasBandSingRequest* request) {
     out.decoder = request->decoder ? request->decoder : "";
     out.plan.transpose = request->transpose;
     out.plan.use_register = request->use_register != 0;
+    if (request->struct_size >= sizeof(ScyllasBandSingRequest)) {   // ABI 3.4.0; a 3.1.0 request keeps the defaults
+        require(request->pitch_follow >= 0.0f && request->pitch_follow <= 1.0f, "request.pitch_follow must be a number from 0 to 1");
+        out.pitch_follow = static_cast<double>(request->pitch_follow);
+        out.pitch_level = request->pitch_level != 0;
+    }
     return out;
 }
 
@@ -96,6 +120,7 @@ void scyllasband_sing_request_init(ScyllasBandSingRequest* request) {
     std::memset(request, 0, sizeof(*request));
     request->struct_size = sizeof(ScyllasBandSingRequest);
     request->use_register = 1;
+    request->pitch_follow = 1.0f;
 }
 
 ScyllasBandStatus scyllasband_score_parse(const char* score_json, int32_t transpose, char** out_json) {

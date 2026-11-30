@@ -455,6 +455,8 @@ int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime* runtime, const 
         for (const Json& value : request.get("contour").elements()) sung_contour.push_back(static_cast<float>(value.num()));
         SungConditioning sung_with_contour = sung;
         if (request.get("contour").is_array()) sung_with_contour.contour = &sung_contour;
+        sung_with_contour.pitch_follow = request.get("pitch_follow").num(1.0);
+        sung_with_contour.pitch_level = request.get("pitch_level").boolean(false);
         std::vector<float> pitch_prefix;   // [2, n] row-major: the contours rendered so far in the chain (v5)
         for (const Json& value : request.get("pitch_prefix").elements()) pitch_prefix.push_back(static_cast<float>(value.num()));
         SentenceRequest sentence_request;

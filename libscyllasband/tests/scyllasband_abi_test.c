@@ -79,6 +79,37 @@ int main(int argc, char** argv) {
         fprintf(stderr, "FAIL version %s is not 3.x\n", version());
         ++failures;
     }
+    /* The sing request: 3.4.0 adds two fields after `decoder`; a request of the earlier size is still taken. */
+    void (*sing_init)(ScyllasBandSingRequest*) = (void (*)(ScyllasBandSingRequest*))dlsym(library, "scyllasband_sing_request_init");
+    ScyllasBandStatus (*preview)(ScyllasBandRuntime*, const ScyllasBandSingRequest*, int32_t, ScyllasBandAudio*) =
+        (ScyllasBandStatus (*)(ScyllasBandRuntime*, const ScyllasBandSingRequest*, int32_t, ScyllasBandAudio*))dlsym(library, "scyllasband_sing_preview");
+    void (*audio_free)(ScyllasBandAudio*) = (void (*)(ScyllasBandAudio*))dlsym(library, "scyllasband_audio_free");
+    if (!sing_init || !preview || !audio_free) {
+        fprintf(stderr, "FAIL the sing request functions are not exported\n");
+        return 1;
+    }
+    ScyllasBandSingRequest sing;
+    memset(&sing, 0xff, sizeof(sing));
+    sing_init(&sing);
+    if (sing.struct_size != sizeof(sing) || sing.pitch_follow != 1.0f || sing.pitch_level != 0 || sing.use_register != 1 ||
+        offsetof(ScyllasBandSingRequest, pitch_follow) < offsetof(ScyllasBandSingRequest, decoder) + sizeof(sing.decoder)) {
+        fprintf(stderr, "FAIL sing request defaults or layout\n");
+        ++failures;
+    }
+    sing.score_json = "{\"bpm\": 120, \"notes\": [[\"la\", \"C4\", 1]]}";
+    const uint32_t sizes[3] = {(uint32_t)sizeof(sing), (uint32_t)offsetof(ScyllasBandSingRequest, pitch_follow), 12};
+    for (int i = 0; i < 3; ++i) {
+        if (i == 1 && sizeof(void*) != 8) continue;   /* the earlier request's size, where it ends at `decoder` without padding */
+        ScyllasBandAudio audio;
+        memset(&audio, 0, sizeof(audio));
+        sing.struct_size = sizes[i];
+        const int ok = preview(NULL, &sing, 8000, &audio) == SCYLLASBAND_OK && audio.sample_count > 0;
+        audio_free(&audio);
+        if (ok != (i < 2)) {
+            fprintf(stderr, "FAIL a sing request of %u bytes was %s\n", sizes[i], ok ? "taken" : "refused");
+            ++failures;
+        }
+    }
     if (failures) return 1;
     printf("abi: 3.0.0 layouts and %d symbols ok (library %s)\n", checked, version ? version() : "?");
     return 0;

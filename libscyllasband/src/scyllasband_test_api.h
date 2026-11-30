@@ -30,7 +30,7 @@ SCYLLASBAND_API int32_t scyllasband_test_phonemize(ScyllasBandRuntime* runtime, 
  * (vocos | bigvgan); for a spoken target of a v5 bundle also "style" (its style row), "controlled" (false: intensity and pace
  * unset, as for rap), "sentence_starts", "min_pauses" and "pitch_prefix" ([2 * n] row-major: the contours rendered so far);
  * on a v5_2 bundle also "creak_rule" (true or false; unset: the bundle's default), for a sung target "contour" ([frames * 3]: its
- * pitch contour beside the score), "prefix_pitch" ([prefix_frames] Hz: the pitch of the prefix frames, for the decoder),
+ * pitch contour beside the score) or "pitch_follow" and "pitch_level" (the pitch settings of a sing request), "prefix_pitch" ([prefix_frames] Hz: the pitch of the prefix frames, for the decoder),
  * and "chunk_index" and "seed", which name the decoder's noise draw}.
  * noise: [2 + latent_dim, noise_frames] row-major (the pitch predictor's two rows, then the flow's); noise_frames must equal the sentence's latent frames. NULL noise only
  * predicts durations. prefix: [latent_dim, prefix_frames] previously spoken latents (flow prefix and decode context).

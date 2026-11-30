@@ -36,6 +36,10 @@ Json describe_plan(const SongPlan& plan, const ResolvedSing& resolved, const Sin
     out.set("steps", Json(resolved.settings.steps));
     out.set("sampler", Json(resolved.settings.sampler));
     out.set("guidance", Json(resolved.settings.guidance));
+    if (request.pitch_follow != 1.0 || request.pitch_level) {
+        out.set("pitch_follow", Json(request.pitch_follow));
+        out.set("pitch_level", Json(request.pitch_level));
+    }
     out.set("fit", song_fit(controls, resolved.score, resolved.voice, request.plan.transpose, request.plan.use_register).to_json());
     return out;
 }
@@ -93,7 +97,9 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
                 if (engine.sings_from_pitch_graph()) gaussian_noise(draw_seed ^ 0xA0761D6478BD642FULL, static_cast<int64_t>(2 * T), 1.0f, pitch);
             }
         };
-        const SungConditioning sung{&item.melody, plan.mode_id, settings.guidance, settings.guidance_until};
+        SungConditioning sung{&item.melody, plan.mode_id, settings.guidance, settings.guidance_until};
+        sung.pitch_follow = request.pitch_follow;
+        sung.pitch_level = request.pitch_level;
         SentenceRequest sentence;
         sentence.voice = voice;
         sentence.language = language;
@@ -159,6 +165,10 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
     metadata.set("decoder", Json(settings.decoder));
     metadata.set("guidance", Json(settings.guidance));
     if (settings.guidance_steps != "all") metadata.set("guidance_steps", Json(settings.guidance_steps));
+    if (request.pitch_follow != 1.0 || request.pitch_level) {
+        metadata.set("pitch_follow", Json(request.pitch_follow));
+        metadata.set("pitch_level", Json(request.pitch_level));
+    }
     metadata.set("seed", request.seed ? Json(static_cast<int64_t>(*request.seed)) : Json());
     metadata.set("graph_contract", Json(engine.graph_contract()));
     metadata.set("samples", Json(song_samples));
@@ -198,6 +208,7 @@ Json singing_info(Engine& engine) {
         if (!singing.guidance_enabled) out.set("guidance_enabled", Json(false));
         if (singing.guidance_steps != "all") out.set("guidance_steps", Json(singing.guidance_steps));
         if (singing.register_floor) out.set("register_floor", Json(*singing.register_floor));
+        out.set("pitch_settings", Json(engine.sings_from_pitch_graph()));
         Json centers{Json::Object{}};
         for (const Voice& voice : engine.voices()) {
             auto found = singing.voice_center.find(voice.id);

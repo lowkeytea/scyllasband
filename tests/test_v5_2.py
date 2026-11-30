@@ -14,7 +14,7 @@ import numpy as np
 from scyllasband.cli import build_parser
 from scyllasband.contract import (BundleError, validate_bundle_layout, CONTOUR_INPUT, GRAPH_CONTRACT_V5_2, VECTOR_INPUTS_V5, VECTOR_INPUTS_V5_2, VOCODER_INPUTS,
                                   VOCODER_INPUTS_V5_2, validate_bundle_layout, vector_inputs)
-from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0
+from scyllasband.engine import Engine, Sentence, creak_trim, edge_silence, speech_block_f0, sung_block_f0, sung_pitch_offset
 from scyllasband.planner import plan_records, records_from_text
 from scyllasband.runtime import ScyllasBandRuntime, SynthesisRequest
 from scyllasband.singing import (Note, Word, beat_shift, consonant_class, consonant_fit, mark_sounded_rests, note_syllables, plan_song, score_durations, sing,
@@ -649,6 +649,73 @@ class SingingV52Test(unittest.TestCase):
         engine._fake.calls.clear()
         sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False, contours=[plan.phrases[0].melody, plan.phrases[1].melody])
         self.assertFalse(_calls(engine, "sung_pitch_estimator"))
+        # The pitch settings: the defaults leave the song as it is; the flow and the decoder follow the changed contour.
+        engine._fake.calls.clear()
+        again = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False, pitch_follow=1.0, pitch_level=False)
+        np.testing.assert_array_equal(again.audio, result.audio)
+        self.assertNotIn("pitch_follow", again.metadata)
+        np.testing.assert_array_equal(_calls(engine, "vector_estimator")[0][CONTOUR_INPUT][0, :frames], contour)
+        engine._fake.calls.clear()
+        written = sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, register=False, pitch_follow=0.0)
+        self.assertEqual((written.metadata["pitch_follow"], written.metadata["pitch_level"]), (0.0, False))
+        flat = _calls(engine, "vector_estimator")[0][CONTOUR_INPUT][0, :frames]
+        np.testing.assert_array_equal(flat[:, 2], contour[:, 2])           # the voicing is the sampled one
+        inside = voiced.copy()                                             # away from a change of note the pitch is the written note
+        base = item.melody[np.maximum.accumulate(np.where(item.melody[:, 2] > 0.5, np.arange(frames), 0)), 0]
+        for change in np.flatnonzero(base[1:] != base[:-1]) + 1:
+            inside[max(0, change - 2):change + 2] = False
+        np.testing.assert_allclose(flat[inside, 0], item.melody[inside, 0], atol=1e-7)
+        np.testing.assert_allclose(_calls(engine, "vocoder")[0]["f0"][0, :2 * frames], sung_block_f0(engine.sung_pitch(flat)), rtol=1e-6)
+        for value in (-0.1, 1.5, float("nan"), "1", True):
+            with self.assertRaisesRegex(ValueError, "pitch_follow"):
+                sing(engine, SCORE, "scylla", "en_us", seed=0, pad=PAD, pitch_follow=value)
+        # A bundle without the pitch graph takes the settings and sings as before.
+        plain = _engine()
+        np.testing.assert_array_equal(sing(plain, SCORE, "scylla", "en_us", seed=0, pad=PAD, pitch_follow=0.0, pitch_level=True).audio,
+                                      sing(plain, SCORE, "scylla", "en_us", seed=0, pad=PAD).audio)
+        arguments = build_parser().parse_args(["sing", "--score", "s.json", "--pitch-follow", "0.5", "--pitch-level"])
+        self.assertEqual((arguments.pitch_follow, arguments.pitch_level), (0.5, True))
+        arguments = build_parser().parse_args(["sing", "--score", "s.json"])
+        self.assertEqual((arguments.pitch_follow, arguments.pitch_level), (1.0, False))
+
+    def test_the_pitch_settings_level_and_weigh_the_sampled_offset(self):
+        # Three notes of 20, 6 and 20 frames with a rest before the last; the sampled offset is 0.3 above the notes plus a wobble.
+        melody = np.zeros((56, 3), np.float32)
+        for begin, count, note in ((2, 20, 0.0), (22, 6, 2 / 24), (34, 20, -1 / 24)):
+            melody[begin:begin + count] = np.stack([np.full(count, note), np.arange(count) / count, np.ones(count)], -1)
+        sounding = melody[:, 2] > 0.5
+        base = melody[np.where(np.maximum.accumulate(np.where(sounding, np.arange(56), -1)) < 0, 2,
+                               np.maximum.accumulate(np.where(sounding, np.arange(56), -1))), 0]
+        wobble = (0.1 * np.sin(np.arange(56))).astype(np.float32)
+        offset, voicing = (0.3 + wobble).astype(np.float32), np.where(np.arange(56) % 11 == 5, -1.0, 1.0).astype(np.float32)
+        same, removed = sung_pitch_offset(offset, voicing, melody, base)
+        np.testing.assert_array_equal(same, offset.astype(np.float64))
+        self.assertEqual(removed, 0.0)
+        # The level: the median over voiced frames at least 4 frames inside their note (the 6-frame note has none).
+        inner = np.zeros(56, bool)
+        inner[6:18] = inner[38:50] = True
+        inner &= voicing > 0
+        levelled, removed = sung_pitch_offset(offset, voicing, melody, base, level=True)
+        self.assertAlmostEqual(removed, float(np.median(offset[inner].astype(np.float64))), places=12)
+        np.testing.assert_allclose(levelled, offset.astype(np.float64) - removed, atol=1e-12)   # every frame, the same amount
+        # Too few frames inside the notes: all voiced frames of the notes; too few of those: nothing.
+        short = melody[:14].copy()
+        _, removed = sung_pitch_offset(offset[:14], voicing[:14], short, base[:14], level=True)
+        self.assertAlmostEqual(removed, float(np.median(offset[:14][(voicing[:14] > 0) & (short[:, 2] > 0.5)].astype(np.float64))), places=12)
+        self.assertEqual(sung_pitch_offset(offset[:9], voicing[:9], melody[:9], base[:9], level=True)[1], 0.0)
+        # The weight scales the offset; a change of note is spread over the glide, weighted by what is not followed.
+        half, _ = sung_pitch_offset(offset, voicing, melody, base, follow=0.5, glide_frames=3.28125)
+        none, _ = sung_pitch_offset(offset, voicing, melody, base, follow=0.0, glide_frames=3.28125)
+        far = np.ones(56, bool)
+        for change in (22, 34):   # the rest carries the note before it, so the second change is where the third note starts
+            far[change - 2:change + 2] = False
+        self.assertEqual((np.flatnonzero(base[1:] != base[:-1]) + 1).tolist(), [22, 34])
+        np.testing.assert_allclose(half[far], 0.5 * offset[far].astype(np.float64), atol=1e-12)
+        np.testing.assert_array_equal(none[far], 0.0)
+        glide = none[20:24] + np.where(np.arange(20, 24) >= 22, 2.0, 0.0)       # the pitch above the first note, in semitones
+        self.assertTrue((np.diff(glide) > 0).all() and 0.0 < glide[0] < 0.2 and 1.8 < glide[-1] < 2.0)
+        np.testing.assert_allclose(glide + glide[::-1], 2.0, atol=1e-12)        # a raised cosine about the change
+        np.testing.assert_allclose(half[20:24], 0.5 * offset[20:24].astype(np.float64) + 0.5 * none[20:24], atol=1e-12)
 
     def test_the_decoder_pitch_is_the_score_melody_bridged_over_rests(self):
         engine = _engine()

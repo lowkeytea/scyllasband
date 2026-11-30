@@ -84,6 +84,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
     sing.add_argument("--transpose", type=int, default=0, help="semitones added to the whole score (to put it in the voice's key) "
                                                                 "before the octave register")
     sing.add_argument("--no-register", action="store_true", help="sing the score in the octave it is written in")
+    sing.add_argument("--pitch-level", action="store_true",
+                      help="on a bundle that samples the pitch contour from the score: centre each phrase on the written pitch (its "
+                           "median offset from the notes is removed; glides and vibrato keep their shape)")
+    sing.add_argument("--pitch-follow", type=float, default=1.0, metavar="0..1",
+                      help="on a bundle that samples the pitch contour from the score: the share of the sampled offset from the "
+                           "written notes that is kept; 1 (default) keeps it all, 0 sings the written notes")
     sing.add_argument("--no-progress", action="store_true")
     sing.set_defaults(func=_sing)
     return parser
@@ -231,7 +237,8 @@ def _sing(args: argparse.Namespace) -> int:
     score = json.loads(args.score.read_text(encoding="utf-8"))
     runtime = _runtime(args)
     result = runtime.sing(score, args.voice, args.language, seed=args.seed, steps=args.steps, sampler=args.sampler, decoder=decoder,
-                          guidance=args.guidance, register=not args.no_register, transpose=args.transpose, progress=_progress(args))
+                          guidance=args.guidance, register=not args.no_register, transpose=args.transpose, progress=_progress(args),
+                          pitch_follow=args.pitch_follow, pitch_level=args.pitch_level)
     _write_outputs(args, result.audio, result.sample_rate, result.metadata)
     return 0
 

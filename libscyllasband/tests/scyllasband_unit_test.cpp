@@ -1403,6 +1403,15 @@ void v5_2_suite(const Json& fixture) {
         const std::vector<float> got = sung ? sung_block_f0(floats(c.get("hz"))) : speech_block_f0(floats(c.get("hz")));
         expect(close_to(got, floats(c.get("expected")), 2e-6), c.get("rule").str() + " blocks of " + label(c.get("hz")));
     }
+    for (const Json& c : fixture.get("pitch_offsets").elements()) {
+        const std::vector<float> sampled = floats(c.get("offset")), voicing = floats(c.get("voicing"));
+        std::vector<double> offset(sampled.begin(), sampled.end());
+        const double removed = sung_pitch_offset(offset, voicing.data(), floats(c.get("melody")), floats(c.get("base")), c.get("follow").num(),
+                                                 c.get("level").boolean(), 24.0, c.get("glide").num());
+        bool same = offset.size() == c.get("expected").size() && std::abs(removed - c.get("removed").num()) < 1e-12;
+        for (std::size_t t = 0; same && t < offset.size(); ++t) same = std::abs(offset[t] - c.get("expected")[t].num()) < 1e-9;
+        expect(same, "pitch settings: follow " + c.get("follow").dump() + (c.get("level").boolean() ? " with the level removed" : ""));
+    }
     for (const Json& c : fixture.get("creak").elements()) {
         CreakRule rule;
         rule.target = c.get("rule").get("target").num();
@@ -1745,6 +1754,42 @@ void v5_2_suite(const Json& fixture) {
             same = result.metadata.get("contour_source").str() == want.get("source").str() && close_to(result.pitch, floats(want.get("pitch")), 2e-6);
         }
         expect(same, "the pitch graph gives the contour of a phrase sung from the score");
+        // The pitch settings of a sung request change the sampled offset before the contour is packed.
+        bool set = plan.phrases.size() == fixture.get("pitch_graph_set").size(), moved = false;
+        for (std::size_t i = 0; set && i < plan.phrases.size(); ++i) {
+            const PhrasePlan& item = plan.phrases[i];
+            SungConditioning sung{&item.melody, plan.mode_id, 1.0, std::nullopt};
+            sung.pitch_follow = 0.25;
+            sung.pitch_level = true;
+            SentenceRequest request;
+            request.voice = "scylla";
+            request.language = "en_us";
+            request.steps = 1;
+            request.sampler = "euler";
+            request.durations = &item.durations;
+            request.sung = &sung;
+            request.noise = [](int64_t frames, float* pitch, float* flow) {
+                std::fill_n(pitch, 2 * frames, 1.0f);
+                std::fill_n(flow, 24 * frames, 1.0f);
+            };
+            const SentenceResult result = graphed->synthesize_sentence(item.sentence, request);
+            set = close_to(result.pitch, floats(fixture.get("pitch_graph_set")[i].get("pitch")), 2e-6);
+            moved = moved || !close_to(result.pitch, floats(fixture.get("pitch_graph")[i].get("pitch")), 2e-6);
+        }
+        expect(set && moved, "the pitch settings shape the contour the pitch graph samples");
+        SingRequest out_of_range;
+        out_of_range.voice = "scylla";
+        out_of_range.pitch_follow = 1.5;
+        bool refused = false;
+        try {
+            resolve_sing_request(frontend, parse_bundle_score(fixture.get("sing").get("score").dump(), graphed->singing()), out_of_range);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a pitch_follow outside 0 to 1 is refused");
+        expect(singing_info(*graphed).get("pitch_settings").boolean() &&
+                   !singing_info(*open("sung")).get("pitch_settings").boolean(true),
+               "voices_json says where the pitch settings act");
         expect(!open("sung")->sings_from_pitch_graph(), "a bundle without the pitch graph sings from the score alone");
     }
 

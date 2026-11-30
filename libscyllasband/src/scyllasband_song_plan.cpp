@@ -775,6 +775,7 @@ ResolvedSing resolve_sing_request(SongFrontend& frontend, const Score& score, co
     if (out.voice.empty()) throw std::invalid_argument("A voice is required");
     out.language = frontend.resolve_language(out.voice, request.language);
     check_style(frontend.singing(), score);
+    if (!(request.pitch_follow >= 0.0 && request.pitch_follow <= 1.0)) throw std::invalid_argument("pitch_follow must be a number from 0 to 1");
     out.score = score;
     out.settings = resolve_sing_settings(frontend, request);
     return out;

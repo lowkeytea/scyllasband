@@ -147,6 +147,10 @@ struct SingRequest {
     std::string sampler;           // empty: the bundle's singing sampler
     std::string decoder;           // empty: the bundle's singing decoder where it has its graphs, else vocos
     std::optional<double> guidance;
+    // Where the bundle samples a phrase's pitch contour from the score: the share of the sampled offset from the written
+    // notes that is kept (0 to 1), and whether each phrase's median offset is removed first (sung_pitch_offset).
+    double pitch_follow = 1.0;
+    bool pitch_level = false;
     PlanSettings plan;
 };
 

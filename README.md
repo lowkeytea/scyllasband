@@ -252,6 +252,13 @@ New to music? [Make It Sing](https://youtu.be/e6yHVbkVcTs) builds a score from n
 
 Singing uses the bundle's singing settings (`v4-20261106`: 4 Euler steps without guidance, the flow distilled from guided 8-step Heun sampling, so a phrase costs the flow what a spoken passage does; the BigVGAN decoder where the bundle carries it; `--steps`, `--sampler`, `--guidance` and `--decoder` override them) and the score's timing in place of the duration and pitch predictors. `--turboSing` (same as `--decoder vocos`) decodes with Vocos, the speech decoder: decoding then costs about as much as for speech instead of most of the render, at the price of some harmonic artefacts on sustained notes in some voices. In Python, `runtime.sing(score, voice_id, language=None, seed=None, steps=None, sampler=None, decoder=None)` returns the same `SynthesisResult` as `synthesize`, with the phrase plan in `metadata["phrases"]`; `runtime.supports_singing` tells whether the loaded bundle can sing. Singing requires a v4 bundle (graph contract `scyllasband_measured_controls_v4`); v3 bundles speak exactly as before and report that they cannot sing.
 
+A bundle with a pitch graph for singing (`controls.delivery_modes.singing.pitch_model`) samples each phrase's pitch contour from the score: the written notes plus an offset per frame, which carries the drift, the glides between notes and the vibrato of a take. Two settings shape that contour, and the flow and the decoder both follow the result:
+
+- `--pitch-level` (Python: `pitch_level=True`) subtracts each phrase's median offset from the whole phrase, so the phrase sits on the written pitch while glides and vibrato keep their shape. The median is read inside the notes, at least 4 frames from their edges; a phrase with fewer than 10 frames to read is left as it is. It is useful when several voices sing the same passage.
+- `--pitch-follow W` (Python: `pitch_follow=W`, from 0 to 1) is the share of the offset that is kept, after the level: 1 keeps it all, 0 sings the written notes with the sampled voicing. Below 1 each change of note is also spread over about 70 ms as a raised cosine, weighted 1 - W, so the notes do not step.
+
+The defaults (`pitch_follow` 1, `pitch_level` off) leave the contour as sampled. A bundle without the pitch graph takes both settings and ignores them, as does a phrase that is given its own contour.
+
 ## Voices and languages
 
 | Voices | English dialect |

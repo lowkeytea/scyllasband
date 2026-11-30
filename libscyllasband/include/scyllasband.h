@@ -30,8 +30,10 @@ extern "C" {
 
 /* 3.1.0 adds records and singing; every 3.0.0 type and function is unchanged. 3.2.0 adds speech styles
    (scyllasband_synthesize_records_style_stream) and scyllasband_score_parse_for; every 3.1.0 type and function is unchanged.
-   3.3.0 adds scyllasband_set_creak_rule and scyllasband_set_edge_silence; every 3.2.0 type and function is unchanged. */
-#define SCYLLASBAND_ABI_VERSION "3.3.0"
+   3.3.0 adds scyllasband_set_creak_rule and scyllasband_set_edge_silence; every 3.2.0 type and function is unchanged.
+   3.4.0 adds pitch_follow and pitch_level at the end of ScyllasBandSingRequest; a request of the 3.1.0 size is still taken
+   (its struct_size tells the two apart), and every other 3.3.0 type and function is unchanged. */
+#define SCYLLASBAND_ABI_VERSION "3.4.0"
 
 typedef struct ScyllasBandRuntime ScyllasBandRuntime;
 
@@ -130,6 +132,7 @@ SCYLLASBAND_API void scyllasband_runtime_destroy(ScyllasBandRuntime* runtime);
    scyllasband_set_creak_rule), "edge_silence": {"default": true or false, "styles": [style]} (only on a bundle that declares
    an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "style_modes": {style: mode} (the mode each
    score style sings in; styles that share a mode are names of one style), "decoders", "default_decoder", "sampler", "steps", "guidance",
+   "pitch_settings" (true where pitch_follow and pitch_level of a sing request act: the bundle samples the pitch contour from the score),
    "voice_midi_center": {voice: MIDI pitch}, "register_band": [below, above] (semitones around the centre the register aims
    for), "max_phrase_seconds", and "guidance_steps" and "register_floor" where the bundle states them}} ("singing" has
    supported = false on spoken-only bundles). Owned by the runtime. */
@@ -216,7 +219,8 @@ SCYLLASBAND_API ScyllasBandStatus scyllasband_set_edge_silence(ScyllasBandRuntim
    numbered ("baby~1", "baby~2", or its syllables "ba~1", "by~2"). The song is sung phrase by phrase (phrases split at rests of
    0.25 s or more), moved by octaves into the voice's sung range (and above the bundle's register floor, where it has one). */
 typedef struct {
-    uint32_t struct_size;      /* sizeof(ScyllasBandSingRequest): set by scyllasband_sing_request_init, checked by every call */
+    uint32_t struct_size;      /* sizeof(ScyllasBandSingRequest): set by scyllasband_sing_request_init, checked by every call
+                                  (the size of the 3.1.0 request, which ends at `decoder`, is taken too) */
     const char* score_json;
     const char* voice_id;
     const char* language;      /* NULL or "": the voice's default language */
@@ -232,9 +236,22 @@ typedef struct {
        speech decoder: much faster ("turbo"), with some harmonic artefacts on sustained notes in some voices. Any other
        name must be one of voices_json "singing.decoders". */
     const char* decoder;
+    /* ABI 3.4.0. The two pitch settings act where the bundle samples a phrase's pitch contour from the score (voices_json
+       "singing.pitch_settings" is true); any other bundle ignores them. The contour is the written notes plus a sampled
+       offset per frame: the drift, glides between notes and vibrato of a take. The flow and the decoder both follow it.
+       pitch_follow, 0 to 1 (default 1): the share of the offset that is kept, after pitch_level. 1 keeps it all; 0 sings the
+       written notes with the sampled voicing. Below 1 each change of note is also spread over about 70 ms as a raised
+       cosine, weighted 1 - pitch_follow, so the notes do not step. */
+    float pitch_follow;
+    /* Nonzero: each phrase's median offset (read inside the notes, at least 4 frames from their edges; phrases with fewer
+       than 10 frames to read are left as they are) is subtracted from the whole phrase before pitch_follow, so the phrase
+       sits on the written pitch and glides and vibrato keep their shape. Useful when several voices sing the same passage.
+       0 (default): the offset as sampled. */
+    int32_t pitch_level;
 } ScyllasBandSingRequest;
 
-/* Fills the defaults and struct_size: no transpose, register on, the bundle's steps, sampler, guidance and decoder, no seed. */
+/* Fills the defaults and struct_size: no transpose, register on, the bundle's steps, sampler, guidance and decoder, no seed,
+   pitch_follow 1 and pitch_level 0. */
 SCYLLASBAND_API void scyllasband_sing_request_init(ScyllasBandSingRequest* request);
 
 /* Checks a score without a runtime (the v4 styles: pop, sung, ballad, rap; for a bundle's own, scyllasband_score_parse_for) and

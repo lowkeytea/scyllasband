@@ -37,7 +37,8 @@ contour beside the score (``contours`` of :func:`sing`). Without one, a bundle w
 score (``controls.delivery_modes.singing.pitch_model``) samples the contour, which goes to the flow and gives the
 decoder its pitch; a bundle without that graph sings from the score alone, and the decoder's pitch is then the score's
 own melody: each note's pitch on the frames where the note sounds, bridged in a straight line across rests and words
-sung without pitch. A bundle may also declare how its sung phrases are planned (:func:`sung_rules`): one syllable per
+sung without pitch. Where the pitch graph samples the contour, two request settings shape it (``pitch_level`` and
+``pitch_follow`` of :func:`sing`). A bundle may also declare how its sung phrases are planned (:func:`sung_rules`): one syllable per
 note, room at the end of each phrase, a fade in place of the release gate, marks on long rests, sung diction, class
 lengths for consonants, and consonants placed ahead of the note.
 """
@@ -951,10 +952,18 @@ def gate_phrase(audio: np.ndarray, sample_rate: int, *, first: float, last: floa
     return audio
 
 
+def check_pitch_follow(value: Any) -> float:
+    """``pitch_follow`` as the engines use it (single precision); it must be a number from 0 to 1."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)) or not 0.0 <= float(value) <= 1.0:
+        raise ValueError(f"pitch_follow must be a number from 0 to 1; got {value!r}")
+    return float(np.float32(value))
+
+
 def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language: str, *, seed: int | None = None,
          steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
          register: bool = True, transpose: int = 0, progress: TextIO | None = None,
-         contours: Sequence[np.ndarray | None] | None = None, **planning: Any) -> "SynthesisResult":
+         contours: Sequence[np.ndarray | None] | None = None, pitch_follow: float = 1.0, pitch_level: bool = False,
+         **planning: Any) -> "SynthesisResult":
     """Render a score as one waveform. ``steps``, ``sampler``, ``decoder`` and ``guidance`` default to the bundle's singing
     settings (``controls.delivery_modes.singing``); on a v4 bundle a preferred decoder the bundle does not carry falls
     back to vocos, on a v5 bundle only when the manifest marks that decoder ``required: false``. ``seed``: phrase ``i``
@@ -963,8 +972,19 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
     ``contours`` (v5_2 bundles): a pitch contour per phrase of :func:`plan_song`, each [frames, 3] in the melody layout
     (pitch as (MIDI - 60) / 24 where voiced, voicing probability, voiced flag) or None; a phrase with one is conditioned
     on it beside the score and decoded with its pitch, a phrase without is sung from the score alone. A bundle that
-    states ``guidance_enabled: false`` sings without guidance: a ``guidance`` other than 1 is refused."""
+    states ``guidance_enabled: false`` sings without guidance: a ``guidance`` other than 1 is refused.
+
+    ``pitch_follow`` and ``pitch_level`` act on a phrase whose contour the bundle's pitch graph samples
+    (``controls.delivery_modes.singing.pitch_model``); a bundle without that graph, and a phrase given its own contour,
+    ignore them. The graph samples each frame's offset from the written note: the drift, glides between notes and
+    vibrato of a take. ``pitch_level`` subtracts each phrase's median offset (read inside the notes, away from their
+    edges) from the whole phrase, so the phrase sits on the written pitch while glides and vibrato keep their shape;
+    useful when several voices sing the same passage. ``pitch_follow`` (0 to 1, after the level) is the share of the
+    offset that is kept: 1 keeps it all, 0 sings the written notes with the sampled voicing. Below 1 each change of note
+    is also spread over about 70 ms as a raised cosine, weighted ``1 - pitch_follow``, so the notes do not step. The
+    flow's contour and the decoder's pitch both come from the result. The defaults leave the sampled contour as it is."""
     from .runtime import SynthesisResult
+    pitch_follow = check_pitch_follow(pitch_follow)
     plan = plan_song(score, engine, voice, language, register=register, transpose=transpose, **planning)
     rules = sung_rules(engine)
     singing = engine.singing
@@ -1008,7 +1028,8 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
         result = engine.synthesize_sentence(item.sentence, voice=voice, language=language, delivery=delivery, steps=steps, sampler=sampler,
                                             rng=rng, durations=item.durations, melody=item.melody, delivery_mode=plan.mode_id,
                                             guidance=guidance, guidance_until=GUIDANCE_STEPS[guidance_steps],
-                                            contour=None if contours is None else contours[item.index])
+                                            contour=None if contours is None else contours[item.index],
+                                            pitch_follow=pitch_follow, pitch_level=bool(pitch_level))
         audio = engine.decode(result.latents, voice=voice, language=language, decoder=decoder, pitch=result.pitch, sung=True, rng=rng)
         # The closing rest is gated after the last note, unless the bundle declares that a phrase only fades out at its end.
         if rules and rules["fade"] is not None:
@@ -1029,4 +1050,6 @@ def sing(engine: Engine, score: Score | Mapping[str, Any], voice: str, language:
                     graph_contract=engine.graph_contract)
     if guidance_steps != "all":
         metadata.update(guidance_steps=guidance_steps)
+    if pitch_follow != 1.0 or pitch_level:
+        metadata.update(pitch_follow=pitch_follow, pitch_level=bool(pitch_level))
     return SynthesisResult(audio=song, sample_rate=sample_rate, metadata=metadata)

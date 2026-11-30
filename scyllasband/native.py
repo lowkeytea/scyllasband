@@ -15,7 +15,8 @@ CUDA) stay on the Python engine unless the native engine is asked for.
 A library is found at SCYLLASBAND_NATIVE_LIB, else in scyllasband/_native/<backend>/ (``python -m scyllasband
 build-native``), else in a checkout's libscyllasband/build/<backend>/. It must be ABI 3.1 or later and built for the
 bundle's backend (litert, apple or onnx); a v5 bundle's speech styles (rap) and its own score styles in ``score_parse`` need
-ABI 3.2, and turning a bundle's creak rule or edge-silence rule on or off (``creak_rule``, ``edge_silence``) needs ABI 3.3.
+ABI 3.2, turning a bundle's creak rule or edge-silence rule on or off (``creak_rule``, ``edge_silence``) needs ABI 3.3, and
+the pitch settings of a sung request (``pitch_follow``, ``pitch_level``) need ABI 3.4.
 """
 
 from __future__ import annotations
@@ -97,10 +98,16 @@ class RecordsRequest(c.Structure):
                 ("seed", c.c_uint64), ("has_seed", c.c_int32), ("temperature", c.c_float), ("normalize_text", c.c_int32), ("pause_ms", c.c_float)]
 
 
-class SingRequest(c.Structure):
+class SingRequestV31(c.Structure):
+    """The sing request of ABI 3.1 to 3.3: the leading fields of :class:`SingRequest`."""
     _fields_ = [("struct_size", c.c_uint32), ("score_json", c.c_char_p), ("voice_id", c.c_char_p), ("language", c.c_char_p),
                 ("transpose", c.c_int32), ("use_register", c.c_int32), ("steps", c.c_int32), ("sampler", c.c_int), ("seed", c.c_uint64),
                 ("has_seed", c.c_int32), ("guidance", c.c_float), ("has_guidance", c.c_int32), ("decoder", c.c_char_p)]
+
+
+class SingRequest(c.Structure):
+    """ABI 3.4. A library of ABI 3.1 to 3.3 fills and reads the leading fields only (its struct_size says so)."""
+    _fields_ = [*SingRequestV31._fields_, ("pitch_follow", c.c_float), ("pitch_level", c.c_int32)]
 
 
 class Audio(c.Structure):
@@ -199,6 +206,8 @@ class NativeLibrary:
         if self.has_test_api:
             self._declare("scyllasband_test_set_noise", None, [c.c_void_p, TestNoise, c.c_void_p])
             self._declare("scyllasband_test_free", None, [c.c_void_p])
+        # ABI 3.4: the pitch settings at the end of the sing request.
+        self.has_pitch_settings = minor >= 4
         self.check_layouts()
 
     def _declare(self, name: str, restype, argtypes) -> None:
@@ -210,8 +219,9 @@ class NativeLibrary:
 
     def check_layouts(self) -> None:
         """The request structures declared here must have the library's sizes (each init fills struct_size)."""
-        for structure, init in ((RecordsRequest, self.lib.scyllasband_records_request_init), (SingRequest, self.lib.scyllasband_sing_request_init)):
-            value = structure()
+        sing_layout = SingRequest if self.has_pitch_settings else SingRequestV31
+        for structure, init in ((RecordsRequest, self.lib.scyllasband_records_request_init), (sing_layout, self.lib.scyllasband_sing_request_init)):
+            value = SingRequest() if structure is sing_layout else structure()
             init(c.byref(value))
             if value.struct_size != c.sizeof(structure):
                 raise NativeUnavailable(f"{self.path}: {structure.__name__} is {value.struct_size} bytes in the library, "
@@ -653,9 +663,16 @@ class NativeRuntime:
     # --- singing -----------------------------------------------------------------------------------------------------
     def _sing_request(self, score: Mapping[str, Any] | str, voice_id: str | None, language: str | None = None, *, seed: int | None = None,
                       steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
-                      register: bool = True, transpose: int = 0) -> SingRequest:
+                      register: bool = True, transpose: int = 0, pitch_follow: float = 1.0, pitch_level: bool = False) -> SingRequest:
+        from .singing import check_pitch_follow
+        pitch_follow = check_pitch_follow(pitch_follow)
         request = SingRequest()
         self.library.lib.scyllasband_sing_request_init(c.byref(request))
+        if self.library.has_pitch_settings:
+            request.pitch_follow, request.pitch_level = pitch_follow, int(bool(pitch_level))
+        elif pitch_follow != 1.0 or pitch_level:
+            raise ValueError(f"{self.library.path} is ABI {self.library.version}, which has no pitch settings for singing; they need "
+                             "ABI 3.4 or later (python -m scyllasband build-native) or --engine python")
         request._keep = [_score_bytes(score), _optional_text(voice_id, "voice"), _optional_text(language, "language"),
                          _optional_text(decoder, "decoder")]
         request.score_json, request.voice_id, request.language, request.decoder = request._keep
@@ -679,14 +696,15 @@ class NativeRuntime:
 
     def sing(self, score: Mapping[str, Any], voice_id: str, language: str | None = None, *, seed: int | None = None,
              steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
-             register: bool = True, transpose: int = 0, progress: TextIO | None = None) -> SynthesisResult:
+             register: bool = True, transpose: int = 0, progress: TextIO | None = None, pitch_follow: float = 1.0,
+             pitch_level: bool = False) -> SynthesisResult:
         if not self.supports_singing:
             raise ValueError("Singing needs a v4 bundle with delivery modes; this bundle is spoken only. Download a current model: "
                              "python -m scyllasband download --yes")
         language = self.resolve_language_for_voice(voice_id, language)
         pieces, phrases, plan, summary = [], [], {}, {}
         events = self.sing_events(score, voice_id, language, seed=seed, steps=steps, sampler=sampler, decoder=decoder, guidance=guidance,
-                                  register=register, transpose=transpose)
+                                  register=register, transpose=transpose, pitch_follow=pitch_follow, pitch_level=pitch_level)
         try:
             for event in events:
                 if event.type == 1:

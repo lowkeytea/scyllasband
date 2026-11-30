@@ -230,6 +230,21 @@ through BigVGAN, or Vocos with `decoder = "vocos"`; a `_v5_2` bundle sings throu
 noise from `seed + i`. Score parse, fit and
 preview don't wait for a request in progress, so an editor can call them while a song renders.
 
+#### Pitch settings (ABI 3.4)
+
+A bundle with a pitch graph for singing (`voices_json` → `"singing": {"pitch_settings": true}`) samples each phrase's
+pitch contour from the score: the written notes plus an offset per frame, which carries the drift, the glides between
+notes and the vibrato of a take. Two fields at the end of `ScyllasBandSingRequest` shape that contour, and the flow and
+the decoder both follow the result:
+
+| Field | Default | Meaning |
+| --- | --- | --- |
+| `pitch_level` | 0 | Nonzero: each phrase's median offset is subtracted from the whole phrase, so the phrase sits on the written pitch while glides and vibrato keep their shape. The median is read inside the notes, at least 4 frames from their edges; a phrase with fewer than 10 frames to read is left as it is. Useful when several voices sing the same passage. |
+| `pitch_follow` | 1 | From 0 to 1: the share of the offset that is kept, after the level. 1 keeps it all; 0 sings the written notes with the sampled voicing. Below 1 each change of note is also spread over about 70 ms as a raised cosine, weighted 1 - `pitch_follow`, so the notes do not step. |
+
+The defaults leave the contour as sampled. A bundle without the pitch graph ignores both fields; a `pitch_follow` outside
+0 to 1 is refused. The plan and the song's metadata carry `pitch_follow` and `pitch_level` when either is set.
+
 On LiteRT each bucket graph a process opens keeps its own working memory, about 2 MB per latent frame for BigVGAN, so a
 song whose phrases fall into several buckets holds several. A decoder window decodes every phrase through one bucket graph
 instead, with `context` frames of overlap either side of each cut: `controls.decoders.bigvgan.window: {"frames": 256,
@@ -251,7 +266,8 @@ renders the 71 s song in 19 s at 764 MB, against 71 s on its CPU.
 `ScyllasBandRecordsRequest` and `ScyllasBandSingRequest` start with `struct_size`; initialize requests with their
 init function so a caller built against another layout gets an error instead of misread fields. Every 3.0.0 type and
 function is unchanged in 3.1 (`scyllasband_abi` checks it), 3.2 adds two functions and 3.3 two more, and neither changes a
-type, so a caller built against 3.0, 3.1 or 3.2 runs on a 3.3 library as it is.
+type. 3.4 adds two fields at the end of `ScyllasBandSingRequest` and still takes a request of the earlier size, with the
+new fields at their defaults, so a caller built against 3.0 to 3.3 runs on a 3.4 library as it is.
 
 ## Build
 
@@ -325,7 +341,8 @@ build/litert/scyllasband_speak --bundle ../scyllasband/models/litert --voice gwe
     --score ../scyllasband/models/melodies/phrase_pop_02.json --turbo-sing --timings 3       # Vocos, timed
 ```
 
-`--score` sings a score on a bundle that sings, with `--sing-steps`, `--guidance`, `--transpose` and `--no-register`; on a
+`--score` sings a score on a bundle that sings, with `--sing-steps`, `--guidance`, `--transpose`, `--no-register`,
+`--pitch-follow` and `--pitch-level`; on a
 v4 bundle `--decoder bigvgan|vocos` picks the decoder (`--turbo-sing` = Vocos), and a `_v5_2` bundle sings through its
 one decoder.
 

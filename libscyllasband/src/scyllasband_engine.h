@@ -113,6 +113,19 @@ std::pair<int64_t, int64_t> edge_silence(std::vector<float>& audio, const std::v
 // block's phase as 2 * pitch * `step`, and sits in the window's context, which is not kept.
 float carried_phase_block(const std::vector<float>& blocks, std::size_t block, double step);
 
+// Singing from the score through a pitch graph: the offset from the written note (semitones) a phrase is packed with.
+// `offset` [T] holds the sampled offsets and is rewritten; `voicing` [T] is the sampled voicing channel (voiced above 0),
+// `melody` [T, 3] the score (note, phase inside the note, note flag) and `base` [T] the written note carried through rests,
+// as (MIDI - 60) / scale. With `level`, the median offset over the frames where a note sounds, the model is voiced and the
+// frame is at least kPitchLevelEdgeFrames inside its note on both sides is subtracted from every frame (fewer than
+// kPitchLevelMinFrames such frames: all voiced frames where a note sounds are read; fewer again: nothing is subtracted).
+// Then the offset is multiplied by `follow` (0 to 1); below 1, each change of the written note is also spread over
+// `glide_frames` frames centred on the change as a raised cosine, weighted 1 - follow. Returns the level removed.
+inline constexpr double kPitchGlideSeconds = 0.07;
+inline constexpr int kPitchLevelEdgeFrames = 4, kPitchLevelMinFrames = 10;
+double sung_pitch_offset(std::vector<double>& offset, const float* voicing, const std::vector<float>& melody, const std::vector<float>& base,
+                         double follow, bool level, double scale, double glide_frames);
+
 // Applies the rule to one sampled contour [2, frames] (pitch line, voicing channel; row-major), before any pitch shift.
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
                        const CreakRule& rule, double scale, double center, double voiced_threshold);
@@ -169,6 +182,10 @@ struct SungConditioning {
     // v5_2: the target's pitch contour [frames, 3] in the melody layout, fed to the flow beside the score and the source of the
     // decoder's pitch; none sings from the score alone (the flow is fed zeros, the decoder the score's melody).
     const std::vector<float>* contour = nullptr;
+    // A target whose contour the bundle's pitch graph samples from the score: the share of the sampled offset that is kept and
+    // whether its level is removed first (sung_pitch_offset). Any other target ignores them.
+    double pitch_follow = 1.0;
+    bool pitch_level = false;
 };
 
 // Fills the initial noise of one target: `pitch` [2, frames] for the pitch predictor, `flow` [latent_dim, frames] for the flow
@@ -341,9 +358,10 @@ private:
     };
     // The pitch contour [length, 3] of a target sung from the score, sampled by the bucket's pitch graph from `noise` [2, length]:
     // (the written note carried through rests plus the sampled offset, where voiced and a note sounds, else 0; voiced; voiced).
+    // `level` and `follow` change the offset first (sung_pitch_offset); off and 1 use it as sampled.
     std::vector<float> score_contour(const Bucket& bucket, const std::vector<float>& melody, const std::vector<int64_t>& expanded_ids,
                                      const std::vector<int>& durations, int64_t voice_id, const std::vector<uint8_t>& latent_mask, int64_t length,
-                                     const std::vector<float>& noise);
+                                     const std::vector<float>& noise, double follow = 1.0, bool level = false);
     Graph& graph(const std::string& component);
     GraphOutput run(const std::string& component, const std::vector<TensorView>& inputs);
     const Bucket& bucket(int64_t frames) const;

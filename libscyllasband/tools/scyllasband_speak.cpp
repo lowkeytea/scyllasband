@@ -30,6 +30,7 @@ const char* kUsage =
     "  times as JSON (the first request includes opening its graphs; later ones show a warm runtime)\n"
     "  --score PATH: sing a melody score (JSON: text, bpm, style, notes) on a v4 bundle instead of speaking; with\n"
     "    [--decoder bigvgan|vocos] [--turbo-sing] (= --decoder vocos) [--sing-steps N] [--guidance G] [--transpose N]\n"
+    "    [--pitch-follow 0..1] [--pitch-level] (bundles that sample the pitch contour from the score)\n"
     "    [--no-register]; --steps, --sampler, --seed, --metadata, --plan-only, --stream and --timings apply as for speech\n"
     "    (--timings: first_audio_ms is the first phrase's audio, audio_s the song's length, rtf_x audio_s per second)\n";
 
@@ -218,6 +219,8 @@ int main(int argc, char** argv) {
         }
         else if (arg == "--transpose") sing_request.transpose = std::stoi(value());
         else if (arg == "--no-register") sing_request.use_register = 0;
+        else if (arg == "--pitch-follow") sing_request.pitch_follow = std::stof(value());
+        else if (arg == "--pitch-level") sing_request.pitch_level = 1;
         else if (arg == "--timings-file") {
             std::ifstream in(value());
             for (std::string line; std::getline(in, line);) {

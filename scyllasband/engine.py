@@ -156,6 +156,65 @@ def edge_silence(audio: np.ndarray, phones: Sequence[str], durations: Sequence[i
     return audio, lead_samples, tail_samples
 
 
+# Singing from the score with ``pitch_follow`` below 1: the seconds a change of note is spread over.
+PITCH_GLIDE_SECONDS = 0.07
+PITCH_LEVEL_EDGE_FRAMES = 4    # ``pitch_level`` reads frames at least this far inside their note on both sides
+PITCH_LEVEL_MIN_FRAMES = 10    # and needs this many frames to act
+
+
+def sung_pitch_offset(offset: np.ndarray, voicing: np.ndarray, melody: np.ndarray, base: np.ndarray, *, follow: float = 1.0,
+                      level: bool = False, scale: float = 24.0, glide_frames: float = 0.07 * 24000 / 512) -> tuple[np.ndarray, float]:
+    """The pitch offset from the written note (semitones, float64 [T]) a sung phrase is packed with, and the level removed.
+
+    ``offset`` and ``voicing`` [T]: the two channels the pitch graph for singing sampled (semitones from the frame's note;
+    voiced where above 0). ``melody`` [T, 3]: the score (note, phase inside the note, note flag). ``base`` [T]: the written
+    note carried through rests, as (MIDI - 60) / ``scale``.
+
+    1. ``level``: the median offset over the frames where a note sounds, the model is voiced and the frame is at least
+       ``PITCH_LEVEL_EDGE_FRAMES`` frames inside its note on both sides is subtracted from every frame of the phrase. With
+       fewer than ``PITCH_LEVEL_MIN_FRAMES`` such frames, all voiced frames where a note sounds are read instead; with
+       fewer than that again, nothing is subtracted. A constant per phrase: glides and vibrato keep their shape.
+    2. ``follow`` (0 to 1): the offset is multiplied by it. Below 1, each change of the written note is also spread over
+       ``glide_frames`` frames centred on the change as a raised cosine, weighted ``1 - follow``; at 0 the pitch is the
+       written note with these glides alone.
+    """
+    offset = np.asarray(offset, np.float64).reshape(-1)
+    melody = np.asarray(melody, np.float32).reshape(-1, 3)
+    length = offset.shape[0]
+    sounding = melody[:, 2] > 0.5
+    removed = 0.0
+    if level and length:
+        read = (np.asarray(voicing).reshape(-1) > 0) & sounding
+        # A note starts where one sounds after a rest, the pitch changes, or the phase inside the note falls back.
+        start = sounding.copy()
+        start[1:] &= ~sounding[:-1] | (melody[1:, 0] != melody[:-1, 0]) | (melody[1:, 1] < melody[:-1, 1])
+        edge = np.zeros(length, bool)
+        begins = np.flatnonzero(start)
+        for begin in begins:
+            end = begin
+            while end < length and sounding[end] and (end == begin or not start[end]):
+                end += 1
+            edge[begin + PITCH_LEVEL_EDGE_FRAMES:max(begin, end - PITCH_LEVEL_EDGE_FRAMES)] = True
+        inner = read & edge
+        chosen = inner if int(inner.sum()) >= PITCH_LEVEL_MIN_FRAMES else read
+        if int(chosen.sum()) >= PITCH_LEVEL_MIN_FRAMES:
+            values = np.sort(offset[chosen])
+            middle = values.shape[0] // 2
+            removed = float(values[middle]) if values.shape[0] % 2 else float((values[middle - 1] + values[middle]) * 0.5)
+            offset = offset - removed
+    follow = float(follow)
+    if follow != 1.0:
+        offset = offset * follow
+        base = np.asarray(base, np.float64).reshape(-1)
+        width = float(glide_frames)
+        frames = np.arange(length, dtype=np.float64)
+        for change in np.flatnonzero(base[1:] != base[:-1]) + 1:   # frame ``change`` is the first of the new note
+            step = (base[change] - base[change - 1]) * float(scale)
+            u = np.clip((frames - (change - 0.5)) / width + 0.5, 0.0, 1.0)
+            offset = offset + (1.0 - follow) * step * (0.5 - 0.5 * np.cos(np.pi * u) - (frames >= change))
+    return offset, removed
+
+
 def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, target: float, min_median_st: float,
                sonorant_chars: str, scale: float, center: float, voiced_threshold: float = 0.5) -> tuple[np.ndarray, dict[str, Any]]:
     """The creak rule (``controls.creak_rule``) on one sampled pitch contour [2, T] (pitch line, voicing channel), before
@@ -772,12 +831,15 @@ class Engine:
         return self.sung_pitch(melody)
 
     def score_contour(self, melody: np.ndarray, phone_ids: Sequence[int], durations: Sequence[int], *, voice_row: int, frames: int,
-                      noise: np.ndarray) -> np.ndarray | None:
+                      noise: np.ndarray, follow: float = 1.0, level: bool = False) -> np.ndarray | None:
         """The pitch contour [T, 3] of a target sung from the score, sampled by the bundle's pitch graph for singing
         (``controls.delivery_modes.singing.pitch_model``), or None when the bundle has no such graph for this bucket.
         ``noise`` [2, T]: a pitch offset from the written note (semitones) and a voicing channel are integrated from it
         with the model's sampler; the contour is (the written note carried through rests plus the offset, where voiced and
-        a note sounds, else 0; voiced; voiced)."""
+        a note sounds, else 0; voiced; voiced).
+
+        ``level`` and ``follow`` change the sampled offset before the contour is packed (:func:`sung_pitch_offset`); the
+        voicing channel is left as sampled. With ``level`` off and ``follow`` 1 the offset is used as sampled."""
         graph = self.sung_pitch_graphs.get(int(frames))
         if graph is None:
             return None
@@ -800,7 +862,14 @@ class Engine:
             base = melody[index, 0]
         voiced = (x[1] > 0) & sounding
         scale = np.float32(((self.f0_rule or {}).get("sung") or {}).get("pitch_scale", 24.0))
-        pitch = np.where(voiced, base + x[0] / scale, np.float32(0.0)).astype(np.float32)
+        if level or float(follow) != 1.0:
+            audio = self.manifest.get("audio", {})
+            glide = PITCH_GLIDE_SECONDS * float(audio.get("sample_rate", 24000)) / float(audio.get("latent_hop_length", 512))   # frames
+            offset, _ = sung_pitch_offset(x[0], x[1], melody, base, follow=float(follow), level=bool(level), scale=float(scale),
+                                          glide_frames=glide)
+            pitch = np.where(voiced, (base.astype(np.float64) + offset / float(scale)).astype(np.float32), np.float32(0.0)).astype(np.float32)
+        else:
+            pitch = np.where(voiced, base + x[0] / scale, np.float32(0.0)).astype(np.float32)
         return np.stack([pitch, voiced.astype(np.float32), voiced.astype(np.float32)], -1)
 
     def identity_feeds(self, voice_row: int) -> dict[str, np.ndarray]:
@@ -844,7 +913,7 @@ class Engine:
                             pitch_steps: int | None = None, pitch_sampler: str | None = None, melody: np.ndarray | None = None,
                             delivery_mode: int | str | None = None, guidance: float = 1.0, pitch_prefix: np.ndarray | None = None,
                             guidance_until: float | None = None, contour: np.ndarray | None = None,
-                            creak_rule: bool | None = None) -> SentenceResult:
+                            creak_rule: bool | None = None, pitch_follow: float = 1.0, pitch_level: bool = False) -> SentenceResult:
         """``delivery``: (values, present[, pitch shift in semitones]) from delivery_inputs. ``voice_row``: the duration / flow
         voice row; defaults to the voice index. The pitch predictor draws its noise from ``rng`` before the flow does.
 
@@ -861,6 +930,9 @@ class Engine:
         score's ``melody`` (None: zeros, singing from the score alone) and the source of the decoder's pitch; speech feeds
         zeros. ``creak_rule``: whether the bundle's creak rule (``controls.creak_rule``) is applied to this target's sampled
         contour; None takes the bundle's default. It applies to spoken targets only, and only on a bundle that declares it.
+        ``pitch_follow`` and ``pitch_level``: for a target sung from the score through the bundle's pitch graph, how much of
+        the sampled offset from the written note is kept and whether its level is removed first (:func:`sung_pitch_offset`);
+        they change nothing for any other target.
         """
         voice_id = self.voice_index(voice) if voice_row is None else int(voice_row)
         language_id = self.language_index(language)
@@ -948,7 +1020,8 @@ class Engine:
             if contour is None and frames in self.sung_pitch_graphs:   # singing from the score: the bundle's pitch graph
                 if pitch_noise is None:
                     pitch_noise = rng.standard_normal((2, length)).astype(np.float32)
-                contour = self.score_contour(melody, target, durations, voice_row=voice_id, frames=frames, noise=pitch_noise)
+                contour = self.score_contour(melody, target, durations, voice_row=voice_id, frames=frames, noise=pitch_noise,
+                                             follow=pitch_follow, level=pitch_level)
                 contour_source = "pitch_graph"
             if self.f0_rule is not None:   # the contour the flow is given, else the score's own melody
                 latent_pitch = self.score_pitch(melody) if contour is None else self.sung_pitch(contour)

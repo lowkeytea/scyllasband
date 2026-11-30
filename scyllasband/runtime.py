@@ -219,11 +219,13 @@ class ScyllasBandRuntime:
 
     def sing(self, score: Mapping[str, Any], voice_id: str, language: str | None = None, *, seed: int | None = None,
              steps: int | None = None, sampler: str | None = None, decoder: str | None = None, guidance: float | None = None,
-             register: bool = True, transpose: int = 0, progress: TextIO | None = None, **planning: Any) -> SynthesisResult:
+             register: bool = True, transpose: int = 0, progress: TextIO | None = None, pitch_follow: float = 1.0,
+             pitch_level: bool = False, **planning: Any) -> SynthesisResult:
         """Sing a melody score (``text``, ``bpm``, ``style``, ``notes``; see :mod:`scyllasband.singing`) with a voice.
         ``steps``, ``sampler``, ``decoder`` and ``guidance`` default to the bundle's singing settings
         (``controls.delivery_modes.singing``); ``transpose`` adds semitones to the whole score, then ``register`` moves it
-        by octaves into the voice's sung range. Further keyword arguments go to :func:`scyllasband.singing.sing`."""
+        by octaves into the voice's sung range. ``pitch_level`` and ``pitch_follow`` shape the pitch contour of a bundle
+        that samples one from the score (:func:`scyllasband.singing.sing`). Further keyword arguments go to :func:`scyllasband.singing.sing`."""
         from .singing import sing as sing_score
         if not self.supports_singing:
             raise ValueError("Singing needs a v4 bundle with delivery modes; this bundle is spoken only. Download a current model: "
@@ -232,7 +234,8 @@ class ScyllasBandRuntime:
             raise ValueError(f"Unsupported sampler {sampler!r}; choose one of {', '.join(SUPPORTED_SAMPLERS)}")
         language = self.resolve_language_for_voice(voice_id, language)
         result = sing_score(self.engine, score, voice_id, language, seed=seed, steps=steps, sampler=sampler, decoder=decoder,
-                            guidance=guidance, register=register, transpose=transpose, progress=progress, **planning)
+                            guidance=guidance, register=register, transpose=transpose, progress=progress, pitch_follow=pitch_follow,
+                            pitch_level=pitch_level, **planning)
         result.metadata.update(backend=self.backend, bundle_dir=str(self.bundle_dir), voice_id=voice_id, engine="python", noise=PYTHON_NOISE)
         return result
 

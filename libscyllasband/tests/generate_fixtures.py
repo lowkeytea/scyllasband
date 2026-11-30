@@ -960,7 +960,41 @@ def v5_2_cases(rng: random.Random) -> dict:
     plan = plan_records(stream_records, resolve_language=lambda voice, language: "en_us", nonverbal_spellings=True)
     stream_frames = [event.metadata["latent_frames"] for event in synthesize_plan_stream(engine, plan, StreamOptions(steps=1, seed=3))
                      if event.type == "audio_chunk"]
-    return dict(blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
+    # The pitch settings of a sung request: the offset rule on random phrases, and the pitch the bundle above keeps with them.
+    from scyllasband.engine import sung_pitch_offset
+    pitch_offsets = []
+    for index in range(60):
+        melody_rows, at = [], 0
+        while at < rng.randint(4, 90):
+            count = rng.randint(1, 22)
+            if rng.random() < 0.25:
+                melody_rows += [(0.0, 0.0, 0.0)] * count
+            else:
+                note = rng.randint(-12, 12) / 24.0
+                melody_rows += [(note, j / count, 1.0) for j in range(count)]
+            at += count
+        melody = np.asarray(melody_rows, np.float32)
+        length = melody.shape[0]
+        sounding = melody[:, 2] > 0.5
+        base = np.zeros(length, np.float32)
+        if sounding.any():
+            carried = np.maximum.accumulate(np.where(sounding, np.arange(length), -1))
+            base = melody[np.where(carried < 0, int(np.argmax(sounding)), carried), 0]
+        offset = np.asarray([rng.gauss(rng.choice([-0.2, 0.1]), 0.4) for _ in range(length)], np.float32)
+        voicing = np.asarray([rng.gauss(0.6, 1.0) for _ in range(length)], np.float32)
+        follow, level, glide = rng.choice([1.0, 0.5, 0.25, 0.0]), index % 3 != 0, rng.choice([3.28125, 1.0, 6.5])
+        expected, removed = sung_pitch_offset(offset, voicing, melody, base, follow=follow, level=level, scale=24.0, glide_frames=glide)
+        pitch_offsets.append(dict(melody=numbers(melody), base=numbers(base), offset=numbers(offset), voicing=numbers(voicing), follow=follow,
+                                  level=level, glide=glide, expected=[float(v) for v in expected], removed=removed))
+    pitch_graph_set = []
+    for item in singing.plan_song(fakes.SCORE, graphed, "scylla", "en_us", pad=fakes.PAD).phrases:
+        result = graphed.synthesize_sentence(item.sentence, voice="scylla", language="en_us", delivery=(np.zeros((1, 5), np.float32), np.zeros((1, 5), bool)),
+                                             steps=1, sampler="euler", durations=item.durations, melody=item.melody, delivery_mode=1,
+                                             pitch_noise=np.ones((2, item.frames), np.float32), noise=np.ones((24, item.frames), np.float32),
+                                             pitch_follow=0.25, pitch_level=True)
+        pitch_graph_set.append(dict(pitch=numbers(result.pitch)))
+    return dict(pitch_offsets=pitch_offsets, pitch_graph_set=pitch_graph_set,
+                blocks=blocks, creak=creak, bundles=bundles, refused=refused, pitch=pitch, decodes=decodes, sing=sing_case,
                 rap=dict(row=rap_row, flow_row=engine.flow_rows[rap_row]), edges=edges, edge_stream=edge_stream, joins=joins, phase_blocks=phase_blocks, windowed=windowed_case, syllable_timing=syllable_timing, pitch_graph=pitch_graph, fits=dict(classes=fit_classes, targets=fit_targets, strip=fit_strip, vowels=fit_vowels, cases=fits), stated_plan=stated_plan, stated_samples=int(stated_song.audio.size),
                 stream=dict(records=stream_records, frames=stream_frames))
 

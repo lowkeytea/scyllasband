@@ -70,7 +70,7 @@ Json sing_stream(Engine& engine, const Score& score, const SingRequest& request,
 std::vector<float> sing(Engine& engine, const Score& score, const SingRequest& request, Json* metadata = nullptr,
                         const PhraseNoiseFn& phrase_noise = nullptr);
 
-// {"supported", "graph_contract", "styles", "decoders", "default_decoder", "sampler", "steps", "guidance",
+// {"supported", "graph_contract", "styles", "decoders", "default_decoder", "sampler", "steps", "guidance", "pitch_settings",
 // "voice_midi_center", "register_band", "max_phrase_seconds"} for scyllasband_voices_json.
 Json singing_info(Engine& engine);
 
