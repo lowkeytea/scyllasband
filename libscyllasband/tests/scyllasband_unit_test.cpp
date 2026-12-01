@@ -2208,11 +2208,92 @@ void v5_2_suite(const Json& fixture) {
     }
 }
 
+// Non-verbal marks against the Python runtime on the fake bundle of tests/test_v5_3.py (generate_fixtures.v5_3_cases): the
+// frames and events of marked phones, the bundles the contract refuses, the marks in the phones, and what speech gives the
+// graphs (the duration graph's pace slot among it).
+void v5_3_suite(const Json& fixture) {
+    events_suite(fixture.get("events"));
+    durations_suite(fixture.get("durations"));
+    {
+        std::map<std::string, int> token_to_id;
+        for (const auto& [token, id] : fixture.get("events").get("token_to_id").items()) token_to_id[token] = static_cast<int>(id.integer());
+        const auto bits = modifier_bits(token_to_id);
+        expect(bits.at(kSpanMark) == fixture.get("bits").get(kSpanMark).integer() && bits.at(kSpanLong) == fixture.get("bits").get(kSpanLong).integer(),
+               "the marks have their own modifier bits");
+    }
+    const Json& files = fixture.get("bundles");
+    std::map<std::string, std::unique_ptr<FakeBundle>> bundles;
+    for (const auto& [name, content] : files.items()) bundles[name] = std::make_unique<FakeBundle>(content);
+    auto open = [&](const std::string& name, std::vector<FakeCall>* log = nullptr, float frames_per_phone = 1.0f) {
+        return fake_engine(*bundles.at(name), files.get(name), log, frames_per_phone);
+    };
+    for (const std::string& name : strings(fixture.get("refused"))) {
+        bool refused = false;
+        try {
+            open(name);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a bundle with " + name + " marks is refused");
+    }
+    expect(open("marked")->v5() && open("marked")->v5_2(), "a v5_3 bundle has the v5_2 graphs");
+    std::map<std::string, std::unique_ptr<Engine>> engines;
+    for (const Json& c : fixture.get("phonemize").elements()) {
+        const std::string bundle = c.get("bundle").str();
+        if (!engines.count(bundle)) engines[bundle] = open(bundle);
+        const Phonemized got = engines.at(bundle)->phonemize(c.get("text").str(), "en_us", c.get("nonverbal").boolean());
+        const std::vector<int64_t> starts(got.word_starts.begin(), got.word_starts.end()),
+            candidates(got.word_boundary_candidates.begin(), got.word_boundary_candidates.end());
+        expect(got.phones == strings(c.get("phones")) && starts == ints(c.get("word_starts")) && candidates == ints(c.get("word_boundary_candidates")),
+               "phonemize " + label(c.get("text")) + " on '" + bundle + "'" + (c.get("nonverbal").boolean() ? "" : " without the non-verbal table") + ": " +
+                   Json::array_of(got.phones).dump());
+    }
+    for (const Json& c : fixture.get("streams").elements()) {
+        const std::string name = "v5_3 stream '" + c.get("name").str() + "'";
+        std::vector<FakeCall> log;
+        auto engine = open(c.get("bundle").str(), &log, static_cast<float>(c.get("frames_per_phone").num()));
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 0;
+        std::vector<std::pair<Json, std::size_t>> spoken;
+        const Plan plan = plan_records(*engine, c.get("records"));
+        expect(same_json(plan.to_json(), c.get("plan")), name + ": plan " + plan.to_json().dump().substr(0, 300));
+        log.clear();
+        synthesize_plan_stream(*engine, plan, options, [&](const StreamEvent& event) {
+            if (event.type == StreamEvent::kAudio) spoken.emplace_back(event.metadata, event.audio->size());
+            return true;
+        });
+        const auto& want = c.get("targets").elements();
+        expect(spoken.size() == want.size(), name + ": " + std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size()));
+        for (std::size_t i = 0; i < std::min(spoken.size(), want.size()); ++i) {
+            const Json& got = spoken[i].first;
+            const Json& w = want[i];
+            bool same = got.get("chunk").get("chunk_id").str() == w.get("chunk_id").str() && got.get("chunk").get("text").str() == w.get("text").str() &&
+                        strings(got.get("phones")) == strings(w.get("phones")) && ints(got.get("durations")) == ints(w.get("durations")) &&
+                        static_cast<int64_t>(spoken[i].second) == w.get("samples").integer();
+            for (const char* key : {"latent_frames", "context_before", "context_after"}) same = same && got.get(key).integer(-1) == w.get(key).integer(-2);
+            expect(same, name + " target " + std::to_string(i) + ": " + got.dump().substr(0, 500));
+        }
+        std::string detail;
+        expect(same_calls(log, c.get("calls"), &detail), name + ": graph calls (" + detail + ")");
+        std::vector<FakeCall> calls;
+        for (const FakeCall& call : log) {
+            if (call.name.rfind("g2p", 0) != 0) calls.push_back(call);
+        }
+        bool slots = calls.size() == c.get("calls").size();
+        for (std::size_t i = 0; slots && i < calls.size(); ++i) {
+            const Json& w = c.get("calls")[i];
+            if (w.has("pace_present")) slots = calls[i].pace_present == w.get("pace_present").boolean() && calls[i].pace == static_cast<float>(w.get("pace").num());
+        }
+        expect(slots, name + ": the pace slot of each graph");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 3) {
-        std::fprintf(stderr, "usage: %s <events|durations|context|delivery|sentences|segments|normalizer|unicode|targets|singing|records|v5|v5_2> <fixtures dir>\n", argv[0]);
+        std::fprintf(stderr, "usage: %s <events|durations|context|delivery|sentences|segments|normalizer|unicode|targets|singing|records|v5|v5_2|v5_3> <fixtures dir>\n", argv[0]);
         return 2;
     }
     const std::string suite = argv[1], dir = argv[2];
@@ -2223,7 +2304,7 @@ int main(int argc, char** argv) {
         {"normalizer", {"normalizer.json", normalizer_suite}}, {"unicode", {"unicode.json", unicode_suite}},
         {"targets", {"targets.json", targets_suite}}, {"singing", {"singing.json", singing_suite}},
         {"records", {"records.json", records_suite}}, {"v5", {"v5.json", v5_suite}},
-        {"v5_2", {"v5_2.json", v5_2_suite}}};
+        {"v5_2", {"v5_2.json", v5_2_suite}}, {"v5_3", {"v5_3.json", v5_3_suite}}};
     auto it = suites.find(suite);
     if (it == suites.end()) {
         std::fprintf(stderr, "unknown suite %s\n", suite.c_str());

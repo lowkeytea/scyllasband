@@ -34,7 +34,7 @@ class SynthesisRequest:
     seed: int | None = None
     temperature: float = 1.0
     normalize_text: bool = True
-    style: str = "spoken"             # a speech style of the bundle (v5: spoken, or rap, which takes no intensity or pace)
+    style: str = "spoken"             # a speech style of the bundle (v5: spoken, or rap: no intensity, pace only as a length scale the bundle declares)
     creak_rule: bool | None = None    # the bundle's creak rule (controls.creak_rule) on or off; None = the bundle's default
     edge_silence: bool | None = None  # the bundle's edge-silence rule (controls.edge_silence) on or off; None = its default
 
@@ -173,7 +173,7 @@ class ScyllasBandRuntime:
                              edge_silence=None if edge_silence is None else bool(edge_silence))
 
     def _styled(self, plan: SynthesisPlan, options: StreamOptions) -> SynthesisPlan:
-        """``plan`` once every chain's delivery is checked against the style (rap takes no intensity or pace)."""
+        """``plan`` once every chain's delivery is checked against the style (rap takes no intensity, and a pace only as a length scale the bundle declares)."""
         for chunk in plan.chunks:
             style_delivery(self.engine, options.style, chunk)
         return plan

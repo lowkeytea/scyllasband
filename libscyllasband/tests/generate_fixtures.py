@@ -999,6 +999,114 @@ def v5_2_cases(rng: random.Random) -> dict:
                 stream=dict(records=stream_records, frames=stream_frames))
 
 
+def v5_3_cases(rng: random.Random) -> dict:
+    """Non-verbal marks against the Python runtime on the fake bundle of tests/test_v5_3.py: the marks in the phones, the
+    frames and events of marked phones, the bundles the contract refuses, and what speech gives the graphs."""
+    import sys
+    from scyllasband.runtime import ScyllasBandRuntime
+    sys.path.insert(0, str(REPO / "tests"))
+    spec = importlib.util.spec_from_file_location("scyllasband_test_v5_3", REPO / "tests" / "test_v5_3.py")
+    fakes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fakes)
+    mark, long = fakes.SPAN_MARK, fakes.SPAN_LONG
+    ids = dict(fakes.PHONE_IDS)
+    bits = modifier_bits(ids)
+
+    events, durations = [], []
+    pool = ["a", "b", "h", "o", "ʊ", "ˈ", "ː"]
+    for _ in range(80):
+        phones, word_starts = ["<sil>"], []
+        for word in range(rng.randint(1, 6)):
+            if word:
+                if rng.random() < 0.3:
+                    phones.append(rng.choice(["<pause_comma>", "<end_stmt>", "<end_question>"]))
+                phones.append("<sil>")
+                word_starts.append(len(phones))
+            if rng.random() < 0.6:
+                phones.append(mark)
+                if rng.random() < 0.4:
+                    phones.append(long)
+            phones += [rng.choice(pool) for _ in range(rng.randint(1, 4))]
+        if rng.random() < 0.5:
+            phones.append("<end_stmt>")
+        phones.append("<sil>")
+        values = [rng.choice([rng.uniform(0, 5), 0.4, 2.5]) for _ in phones]
+        values = np.asarray(values, np.float32).tolist()
+        frames = frames_to_durations(values, phones)
+        durations.append(dict(phones=phones, values=values, scale=1.0, pause_scale=1.0, min_pauses=[], min_pause_frames=0.0, expected=frames))
+        expected = frame_events(phones, frames, word_starts, [], ids, bits)
+        events.append(dict(phones=phones, durations=frames, word_starts=word_starts, following=[],
+                           expected={key: value.tolist() for key, value in expected.items()}))
+
+    bundles: dict[str, dict] = {}
+    quiet = dict(pause_marks=dict(token="<nonverbal>", default="none"))
+
+    def engine_of(name: str, frames_per_phone: float = 1.0, **options):
+        engine = fakes._engine(frames_per_phone, **options)
+        bundle = Path(engine._tmp.name) / "bundle"
+        bundles.setdefault(name, _bundle_files(bundle))
+        return engine, bundle
+
+    variants = dict(marked=dict(quiet, **fakes.PASSAGE), unmarked=dict(quiet, contract=fakes.GRAPH_CONTRACT_V5_2, marks=None, **fakes.PASSAGE),
+                    earlier=dict(quiet, contract=fakes.GRAPH_CONTRACT_V5_2, **fakes.PASSAGE),
+                    limited=dict(quiet, marks=dict(fakes.MARKS, languages=["en-GB", "vi"]), **fakes.PASSAGE),
+                    listed=dict(quiet, marks=dict(fakes.MARKS, languages=["vi", "en_us"]), **fakes.PASSAGE),
+                    off=dict(quiet, marks=dict(fakes.MARKS, enabled=False), **fakes.PASSAGE),
+                    untyped=dict(quiet, marks=dict(fakes.MARKS, default="none"), **fakes.PASSAGE),
+                    sounded=dict(fakes.PASSAGE))
+    phonemize = []
+    texts = ["ab oh, ohh. ha ha uh ab", "z ab oh uh ab", "Oh! OHH? oh-h o'h", "uh-huh ab", "ab uhhuh.", "oh", "ohh ohh", "ha ha ha", "haha oh",
+             '"oh" (ohh) ab', "hello below", "z oh", "z oh ohh ab", "uh uh, hello.", "ab, oh; ohh: uh - ha"]
+    for name in ("marked", "unmarked", "earlier", "limited", "listed", "off", "untyped"):
+        engine, _ = engine_of(name, **variants[name])
+        for text in texts:
+            for nonverbal in (True, False):
+                result = engine.phonemize(text, language="en_us", nonverbal=nonverbal)
+                phonemize.append(dict(bundle=name, text=text, nonverbal=nonverbal, phones=result["phones"], word_starts=result["word_starts"],
+                                      word_boundary_candidates=result["word_boundary_candidates"]))
+
+    refused = []
+    plain_vocab = {p: i for i, p in enumerate(fakes.V5_VOCAB)}
+    for name, options in (("undeclared", dict(marks=None)), ("no_tokens", dict(vocab=plain_vocab)),
+                          ("no_words", dict(marks=dict(fakes.MARKS, words=[]))), ("long_unlisted", dict(marks=dict(fakes.MARKS, long_words=["ahh"]))),
+                          ("earlier_no_tokens", dict(contract=fakes.GRAPH_CONTRACT_V5_2, vocab=plain_vocab)),
+                          ("other_token", dict(contract=fakes.GRAPH_CONTRACT_V5_2, marks=dict(fakes.MARKS, marker=dict(token="<nonverbal>")))),
+                          ("other_bit", dict(marks=dict(fakes.MARKS, long=dict(token=long, modifier_bit=128))))):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundles[name] = _bundle_files(fakes._bundle(Path(tmp), **options))
+        refused.append(name)
+
+    S = "scylla"
+    text = lambda value, **request: records_from_text(value, voice=S, language=None, **request)   # noqa: E731
+    scenarios = [("a marked word", "marked", text("hello oh wow."), 1.0), ("a long mark", "marked", text("ab ohh, ab."), 2.0),
+                 ("marks are not phones", "marked", text("oh a.", pace=1.0), 1.0), ("four phones with marks", "marked", text("ohh ab.", pace=1.0), 1.0),
+                 ("a pace", "marked", text("hello oh.", pace=1.0), 1.0), ("no pace given", "marked", text("hello oh."), 1.0),
+                 ("several sentences", "marked", text("oh. ab ab. ha ha, ab ab. uh."), 1.0), ("sounded pauses", "sounded", text("oh, ab. ohh ab? ab."), 1.0),
+                 ("without the key", "unmarked", text("hello oh wow. ohh ab."), 1.0), ("an earlier contract with the key", "earlier", text("hello oh wow."), 1.0),
+                 ("another language", "limited", text("hello oh wow."), 1.0)]
+    streams = []
+    for name, variant, records, frames_per_phone in scenarios:
+        engine, bundle = engine_of(variant, frames_per_phone, **variants[variant])
+        runtime = ScyllasBandRuntime(engine, bundle_dir=bundle, backend="onnx")
+        case = dict(name=name, bundle=variant, records=records, frames_per_phone=frames_per_phone, plan=runtime.plan_records(records).to_dict())
+        engine._fake.calls.clear()
+        targets = []
+        for event in runtime.synthesize_stream(records, steps=1, seed=0):
+            if event.type == "audio_chunk":
+                meta = event.metadata
+                targets.append(dict(chunk_id=event.chunk.chunk_id, text=event.chunk.text, samples=int(event.audio.size),
+                                    **{key: meta[key] for key in ("phones", "durations", "latent_frames", "context_before", "context_after")}))
+        calls = _graph_calls(engine)
+        slots = [c for c in engine._fake.calls if not c["name"].startswith("g2p")]
+        for row, call in zip(calls, slots):
+            if "delivery_present" in call:
+                row.update(pace_present=bool(call["delivery_present"][0, 1]), pace=float(call["delivery_values"][0, 1]))
+        case.update(targets=targets, calls=calls)
+        streams.append(case)
+    return dict(events=dict(token_to_id=ids, cases=events), durations=dict(cases=durations), bundles=bundles, refused=refused, phonemize=phonemize,
+                streams=streams, bits={mark: bits[mark], long: bits[long]})
+
+
 def rng_array(rng: random.Random, count: int, low: float, high: float) -> np.ndarray:
     return np.asarray([rng.uniform(low, high) for _ in range(count)], np.float64)
 
@@ -1138,7 +1246,8 @@ def main() -> None:
                     context=dict(cases=context_cases(rng)), delivery=dict(cases=delivery_cases()), text=text_cases(),
                     normalizer=dict(cases=normalizer_cases()), unicode=dict(cases=unicode_cases()),
                     targets=dict(choose=choose_cases(rng), streams=stream_cases()), singing=singing_cases(), records=records_cases(),
-                    v5=v5_cases(random.Random(20261123)), v5_2=v5_2_cases(random.Random(20261128)))
+                    v5=v5_cases(random.Random(20261123)), v5_2=v5_2_cases(random.Random(20261128)),
+                    v5_3=v5_3_cases(random.Random(20261130)))
     for name, data in fixtures.items():
         (OUT / f"{name}.json").write_text(json.dumps(data, ensure_ascii=False, indent=None, separators=(",", ":")) + "\n", encoding="utf-8")
         print(f"{OUT / name}.json")

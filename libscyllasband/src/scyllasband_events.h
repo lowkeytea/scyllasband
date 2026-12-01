@@ -32,6 +32,17 @@ bool is_punctuation_phone(const std::string& phone);
 // Pause-content marks of a v5 vocabulary (<nonverbal>, <breath>): zero-frame tokens in front of the punctuation run before a
 // pause; they reach that pause's frames as a modifier-event bit.
 bool is_pause_mark(const std::string& phone);
+// Non-verbal marks (vocabularies that hold them; a bundle asks for them in controls.nonverbal_marks): a zero-frame token in
+// front of a non-verbal word, followed by a second one for the word's long spelling. They reach the frames of the phones they
+// describe as modifier-event bits: from the mark to the next <token> or the end (events.py span_mark_spans).
+inline const char* const kSpanMark = "<nv>";
+inline const char* const kSpanLong = "<nv_long>";
+bool is_span_mark(const std::string& phone);
+struct MarkedSpan {
+    std::size_t first, end;  // phones [first, end)
+    bool is_long;
+};
+std::vector<MarkedSpan> span_mark_spans(const std::vector<std::string>& phones);
 // `phones` of one sentence (silence to silence) with `mark` in front of the punctuation run before every pause that follows
 // punctuation; `moved[i]` = the new index of original phone i. The leading silence is never marked, the trailing one only
 // with `last` (a sentence followed by more of the passage).

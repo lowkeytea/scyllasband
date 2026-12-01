@@ -30,6 +30,11 @@ SILENCE = "<sil>"
 # pause holds (<nonverbal> = sound in the gap). They reach that pause's frames as a modifier-event bit.
 PAUSE_MARKS = frozenset({"<breath>", "<nonverbal>"})
 SOUNDED_PAUSE = "<nonverbal>"
+# Non-verbal marks (vocabularies that hold them; a bundle asks for them in controls.nonverbal_marks): a zero-frame token in
+# front of a non-verbal word ("ugh", "hmm"), followed by a second one for the word's long spelling ("ohh"). They reach the
+# frames of the phones they describe as modifier-event bits: from the mark to the next <token> or the end.
+SPAN_MARK, SPAN_LONG = "<nv>", "<nv_long>"
+SPAN_MARKS = frozenset({SPAN_MARK, SPAN_LONG})
 # "Uh-uh" / "Nuh-uh" opening a sentence (v5): the vowel, stop, break and vowel of the word, and the least frames of the
 # first vowel, the break and the second vowel. The duration model gives the first vowel 1 to 3 frames and no break there,
 # which is heard as "ahh" / "nah"; inside and at the end of a sentence its own lengths are right.
@@ -56,7 +61,7 @@ def frames_to_durations(values: Sequence[float], phones: Sequence[str], *, scale
         if phone == SILENCE:
             if index in floored:
                 frames = max(frames, floor)
-        elif is_non_acoustic_phone_modifier(phone) or is_punctuation_pause_phone(phone) or phone in PAUSE_MARKS:
+        elif is_non_acoustic_phone_modifier(phone) or is_punctuation_pause_phone(phone) or phone in PAUSE_MARKS or phone in SPAN_MARKS:
             frames = 0
         else:
             frames = max(1, frames)
@@ -65,8 +70,27 @@ def frames_to_durations(values: Sequence[float], phones: Sequence[str], *, scale
 
 
 def modifier_bits(token_to_id: Mapping[str, int]) -> dict[str, int]:
-    tokens = [t for t, _ in sorted(token_to_id.items(), key=lambda kv: kv[1]) if is_non_acoustic_phone_modifier(t) or t in PAUSE_MARKS]
+    tokens = [t for t, _ in sorted(token_to_id.items(), key=lambda kv: kv[1]) if is_non_acoustic_phone_modifier(t) or t in PAUSE_MARKS or t in SPAN_MARKS]
     return {token: 1 << bit for bit, token in enumerate(tokens)}
+
+
+def span_mark_spans(phones: Sequence[str]) -> list[tuple[int, int, bool]]:
+    """(first phone, end, long) of the phones each non-verbal mark describes: everything after the mark (and its long mark) up
+    to the next <token> (a silence, punctuation, another mark) or the end."""
+    out, index, count = [], 0, len(phones)
+    while index < count:
+        if phones[index] != SPAN_MARK:
+            index += 1
+            continue
+        first = index + 1
+        long = first < count and phones[first] == SPAN_LONG
+        first += int(long)
+        end = first
+        while end < count and not str(phones[end]).startswith("<"):
+            end += 1
+        out.append((first, end, bool(long)))
+        index = end
+    return out
 
 
 def sentence_types(phones: Sequence[str], following: Sequence[str]) -> list[int]:
@@ -129,10 +153,24 @@ def frame_events(phones: Sequence[str], durations: Sequence[int], word_starts: S
             if owner_span is not None and bit:
                 modifier[owner_span[0]:owner_span[1]] |= bit
 
+    marked = span_mark_spans(phones) if any(phone in SPAN_MARKS for phone in phones) else []
+    if marked:
+        if SPAN_MARK not in bits or SPAN_LONG not in bits:
+            raise ValueError("The phones carry non-verbal marks, but the vocabulary's modifier bits do not include them")
+        starts = np.concatenate([[0], np.cumsum(np.asarray(durations, np.int64))])
+        for first, end, long in marked:
+            if starts[end] > starts[first]:
+                modifier[int(starts[first]):int(starts[end])] |= int(bits[SPAN_MARK]) | (int(bits[SPAN_LONG]) if long else 0)
+
     word_start_id = len(token_to_id)
     for index in word_starts:
         if not 0 <= index < count:
             continue
+        if marked and phones[index] in SPAN_MARKS:   # a marked word starts on its first phone, as an unmarked word does
+            while index < count and phones[index] in SPAN_MARKS:
+                index += 1
+            if index >= count:
+                continue
         span = spans[index]
         if span is not None:
             if not (boundary[span[0]:span[1]] > 0).any():

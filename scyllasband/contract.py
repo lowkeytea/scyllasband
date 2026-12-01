@@ -1,6 +1,6 @@
 """Bundle contract: what a Scylla's Band model bundle must contain for this runtime.
 
-Four graph contracts are accepted:
+Five graph contracts are accepted:
 
 - ``scyllasband_measured_controls_v3``: the spoken model. The flow (``vector_estimator[_N]``) takes ``VECTOR_INPUTS``.
 - ``scyllasband_measured_controls_v4``: the same graphs plus singing. The flow takes ``VECTOR_INPUTS_V4``, which adds the
@@ -47,6 +47,18 @@ Four graph contracts are accepted:
     per bucket that samples the contour of a phrase sung from the score; its inputs, sampler and packing), and the
     planning rules ``timing``, ``phrase_room``, ``phrase_fade``, ``gap_marks``, ``diction``, ``consonant_fit`` and
     ``beat_shift`` (:func:`scyllasband.singing.sung_rules`).
+- ``scyllasband_measured_controls_v5_3``: the v5_2 contract (same graphs and inputs, every key above) for a model trained
+  with non-verbal marks. Such a bundle must declare ``controls.nonverbal_marks`` {marker: {token}, long: {token}, words,
+  long_words, languages, enabled, default}: in front of the phones of every typed word of ``words`` the phone sequence
+  gets the marker token, and after it the long token when the word is one of ``long_words``. A word is compared on its
+  ASCII letters alone, lower case ("Uh-huh" is ``uhhuh``; each word of "ha ha" is marked on its own), as the text reaches
+  the G2P (after the spelling rules for non-verbal words). Both tokens are in the phone vocabulary, own no frames, are
+  not spoken phones and count as context phones; a marked word is one word group, and its word start is its first phone
+  after the marks. The flow and pitch graphs see a mark as a modifier-event bit (each mark has its own bit, in the order
+  of the vocabulary ids; ``marker.modifier_bit`` and ``long.modifier_bit``, where given, must be those) on the frames of
+  the phones from the mark to the next ``<...>`` token. ``languages`` limits the marks to those languages ("en" covers
+  "en_us" and "en_gb"; not given: every language); ``enabled`` false or a ``default`` other than "typed" turns them off.
+  Sung lyrics take no marks.
 
 ``CONTRACT_VERSION`` stays ``1.0.0``: it names the manifest layout (assets, components, buckets, controls), which v4 bundles
 keep; what changed is the graph contract, which the manifest declares separately and the runtime reads per bundle. A v3
@@ -64,9 +76,12 @@ GRAPH_CONTRACT = "scyllasband_measured_controls_v3"
 GRAPH_CONTRACT_V4 = "scyllasband_measured_controls_v4"
 GRAPH_CONTRACT_V5 = "scyllasband_measured_controls_v5"
 GRAPH_CONTRACT_V5_2 = "scyllasband_measured_controls_v5_2"   # v5 with a decoder that takes pitch and noise
+GRAPH_CONTRACT_V5_3 = "scyllasband_measured_controls_v5_3"   # v5_2 for a model trained with non-verbal marks
 GRAPH_CONTRACTS_V5 = (GRAPH_CONTRACT_V5, "scyllasband_measured_controls_v5_1")   # one contract under either name
+# The contracts whose decoder takes pitch and noise and whose flow takes the sung contour.
+GRAPH_CONTRACTS_V5_2 = (GRAPH_CONTRACT_V5_2, GRAPH_CONTRACT_V5_3)
 # Every contract with the v5 tables (identity vectors, style rows, the pitch prefix, pause marks).
-GRAPH_CONTRACTS_V5_FAMILY = (*GRAPH_CONTRACTS_V5, GRAPH_CONTRACT_V5_2)
+GRAPH_CONTRACTS_V5_FAMILY = (*GRAPH_CONTRACTS_V5, *GRAPH_CONTRACTS_V5_2)
 GRAPH_CONTRACTS = (GRAPH_CONTRACT, GRAPH_CONTRACT_V4, *GRAPH_CONTRACTS_V5_FAMILY)
 DURATION_INPUTS = ("span_phone_ids", "span_segment_ids", "span_mask", "voice_id", "language_id", "delivery_values", "delivery_present")
 CONTEXT_INPUTS = ("span_context_phone_ids", "span_context_segment_ids", "span_context_mask")
@@ -114,7 +129,7 @@ def load_manifest(bundle_dir: str | Path) -> dict[str, Any]:
 def vector_inputs(graph_contract: str | None) -> tuple[str, ...]:
     """The flow's inputs under a graph contract: v4 adds the delivery mode id (v3 has none), v5 the identity vector, v5_2
     the sung contour."""
-    if graph_contract == GRAPH_CONTRACT_V5_2:
+    if graph_contract in GRAPH_CONTRACTS_V5_2:
         return VECTOR_INPUTS_V5_2
     if graph_contract in GRAPH_CONTRACTS_V5_FAMILY:
         return VECTOR_INPUTS_V5
@@ -142,13 +157,14 @@ def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
         raise BundleError("Bundle declares no latent-frame buckets")
     expected = dict(COMPONENT_INPUTS)
     v5 = graph_contract in GRAPH_CONTRACTS_V5_FAMILY
-    vocoder_inputs = VOCODER_INPUTS_V5_2 if graph_contract == GRAPH_CONTRACT_V5_2 else VOCODER_INPUTS
+    vocoder_inputs = VOCODER_INPUTS_V5_2 if graph_contract in GRAPH_CONTRACTS_V5_2 else VOCODER_INPUTS
     optional_keys = dict(OPTIONAL_BUCKET_COMPONENTS)
     if v5:
         expected["duration_predictor"] = DURATION_INPUTS_V5
         _validate_v5(bundle_dir, manifest)
-        if graph_contract == GRAPH_CONTRACT_V5_2:
+        if graph_contract in GRAPH_CONTRACTS_V5_2:
             _validate_v5_2(manifest)
+        _validate_nonverbal_marks(bundle_dir, manifest, required=graph_contract == GRAPH_CONTRACT_V5_3)
         # Any decoder the manifest declares may be named by a bucket under its component's base name.
         for spec in (controls.get("decoders") or {}).values():
             if str(spec.get("component") or "vocoder") != "vocoder":
@@ -255,6 +271,27 @@ def _validate_v5_2(manifest: Mapping[str, Any]) -> None:
     if not well_formed or not isinstance(rule.get("default"), bool):
         raise BundleError("Bundle controls.creak_rule must give default (true or false), target (between 0 and 1), min_median_st and "
                           "sonorant_chars")
+
+
+def _validate_nonverbal_marks(bundle_dir: Path, manifest: Mapping[str, Any], *, required: bool) -> None:
+    """``controls.nonverbal_marks`` where a bundle declares it (a v5_3 bundle must): both tokens in the phone vocabulary, a
+    word list, and the long words among the words."""
+    controls, assets = manifest.get("controls") or {}, manifest.get("assets") or {}
+    marks = controls.get("nonverbal_marks")
+    if marks is None:
+        if required:
+            raise BundleError("A bundle under this graph contract must declare controls.nonverbal_marks (marker.token, long.token, words)")
+        return
+    words = marks.get("words") if isinstance(marks, Mapping) else None
+    if not isinstance(words, list) or not words or not isinstance(marks.get("long_words", []), list):
+        raise BundleError("Bundle controls.nonverbal_marks must give marker.token, long.token and words (a list), and long_words as a list")
+    vocab = json.loads((bundle_dir / assets["phone_vocab"]).read_text(encoding="utf-8"))
+    vocab = dict(vocab.get("token_to_id", vocab))
+    tokens = [(marks.get(key) or {}).get("token") if isinstance(marks.get(key), Mapping) else None for key in ("marker", "long")]
+    if any(token not in vocab for token in tokens):
+        raise BundleError(f"Bundle non-verbal marks {tokens[0]!r} and {tokens[1]!r} are not both in the phone vocabulary")
+    if not set(marks.get("long_words", [])) <= set(words):
+        raise BundleError("Bundle controls.nonverbal_marks.long_words must be among its words")
 
 
 def _release(controls: Mapping[str, Any]) -> str | None:

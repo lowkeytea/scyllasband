@@ -20,9 +20,11 @@ const char* const kGraphContractV4 = "scyllasband_measured_controls_v4";
 const char* const kGraphContractV5 = "scyllasband_measured_controls_v5";
 const char* const kGraphContractV5_1 = "scyllasband_measured_controls_v5_1";
 const char* const kGraphContractV5_2 = "scyllasband_measured_controls_v5_2";
+const char* const kGraphContractV5_3 = "scyllasband_measured_controls_v5_3";  // v5_2 for a model trained with non-verbal marks
+bool is_v5_2_contract(const std::string& contract) { return contract == kGraphContractV5_2 || contract == kGraphContractV5_3; }
 
 bool is_v5_contract(const std::string& contract) {
-    return contract == kGraphContractV5 || contract == kGraphContractV5_1 || contract == kGraphContractV5_2;
+    return contract == kGraphContractV5 || contract == kGraphContractV5_1 || is_v5_2_contract(contract);
 }
 
 std::vector<float> speech_block_f0(const std::vector<float>& latent_hz) {
@@ -282,7 +284,7 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     // pitch predictor takes the contour rendered so far as a prefix, and pauses after punctuation carry the sounded-pause
     // mark by default (controls.pause_marks).
     v5_ = is_v5_contract(graph_contract_);
-    v5_2_ = graph_contract_ == kGraphContractV5_2;
+    v5_2_ = is_v5_2_contract(graph_contract_);
     // v4 and v5 flows take the delivery mode id on every call (the spoken row for speech); v3 flows have no such input.
     feeds_delivery_mode_ = graph_contract_ == kGraphContractV4 || v5_;
     const Json& modes = controls.get("delivery_modes");
@@ -391,6 +393,15 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     voice_to_id_ = load_index(asset("voice_index"));
     language_to_id_ = load_index(asset("language_index"));
     bits_ = modifier_bits(phone_to_id_);
+    // Optional (controls.nonverbal_marks): where the manifest states the marks' modifier bits, they are the vocabulary's.
+    for (const char* key : {"marker", "long"}) {
+        const Json& mark = controls.get("nonverbal_marks").get(key);
+        auto bit = bits_.find(mark.get("token").str());
+        if (bit != bits_.end() && mark.get("modifier_bit").is_number() && bit->second != mark.get("modifier_bit").integer()) {
+            throw std::invalid_argument("Bundle non-verbal mark '" + bit->first + "' states modifier bit " + std::to_string(mark.get("modifier_bit").integer()) +
+                                        ", but the phone vocabulary gives it " + std::to_string(bit->second));
+        }
+    }
     for (const auto& entry : singing_.diction) {   // sung diction and the gap mark name phones of the vocabulary
         if (!phone_to_id_.count(entry.second)) throw std::invalid_argument("This bundle's sung diction names phones outside its vocabulary: " + entry.second);
     }
@@ -605,10 +616,10 @@ void Engine::validate() const {
     }
     const Json& controls = manifest_.get("controls");
     const std::string contract = controls.get("graph_input_contract").str();
-    const bool v4 = contract == kGraphContractV4, v5 = is_v5_contract(contract), v5_2 = contract == kGraphContractV5_2;
+    const bool v4 = contract == kGraphContractV4, v5 = is_v5_contract(contract), v5_2 = is_v5_2_contract(contract);
     if (contract != kGraphContract && !v4 && !v5) {
         throw std::invalid_argument("Bundle graph contract '" + contract + "' is not supported by this runtime (expected one of '" + kGraphContract +
-                                    "', '" + kGraphContractV4 + "', '" + kGraphContractV5 + "', '" + kGraphContractV5_1 + "', '" + kGraphContractV5_2 +
+                                    "', '" + kGraphContractV4 + "', '" + kGraphContractV5 + "', '" + kGraphContractV5_1 + "', '" + kGraphContractV5_2 + "', '" + kGraphContractV5_3 +
                                     "'). Download the current model.");
     }
     const std::vector<std::string>& vector_inputs = v5_2 ? kVectorInputsV5_2 : v5 ? kVectorInputsV5 : v4 ? kVectorInputsV4 : kVectorInputs;
@@ -670,6 +681,7 @@ void Engine::validate() const {
     }
     if (v5) validate_v5();
     if (v5_2) validate_v5_2();
+    if (v5) validate_nonverbal_marks(contract == kGraphContractV5_3);
     const Json& voices = manifest_.get("voices");
     if (voices.size() == 0) throw std::invalid_argument("Bundle voices must each declare their languages");
     for (const Json& v : voices.elements()) {
@@ -726,6 +738,35 @@ void Engine::validate_v5() const {
         if (!marks.get("token").is_string() || !token_to_id.has(marks.get("token").str())) {
             throw std::invalid_argument("Bundle pause mark '" + marks.get("token").str() + "' is not in the phone vocabulary");
         }
+    }
+}
+
+// controls.nonverbal_marks where a bundle declares it (a v5_3 bundle must; contract.py _validate_nonverbal_marks): both tokens
+// in the phone vocabulary, a word list, and the long words among the words.
+void Engine::validate_nonverbal_marks(bool required) const {
+    const Json& marks = manifest_.get("controls").get("nonverbal_marks");
+    if (marks.is_null()) {
+        if (required) {
+            throw std::invalid_argument("A bundle under this graph contract must declare controls.nonverbal_marks (marker.token, long.token, words)");
+        }
+        return;
+    }
+    const Json& words = marks.get("words");
+    const Json& long_words = marks.get("long_words");
+    if (!marks.is_object() || !words.is_array() || words.size() == 0 || !(long_words.is_null() || long_words.is_array())) {
+        throw std::invalid_argument("Bundle controls.nonverbal_marks must give marker.token, long.token and words (a list), and long_words as a list");
+    }
+    const Json vocab = Json::parse_file(bundle_dir_ + "/" + manifest_.get("assets").get("phone_vocab").str());
+    const Json& token_to_id = vocab.has("token_to_id") ? vocab.get("token_to_id") : vocab;
+    const Json& mark = marks.get("marker").get("token");
+    const Json& long_mark = marks.get("long").get("token");
+    if (!mark.is_string() || !long_mark.is_string() || !token_to_id.has(mark.str()) || !token_to_id.has(long_mark.str())) {
+        throw std::invalid_argument("Bundle non-verbal marks '" + mark.str() + "' and '" + long_mark.str() + "' are not both in the phone vocabulary");
+    }
+    std::set<std::string> listed;
+    for (const Json& word : words.elements()) listed.insert(word.str());
+    for (const Json& word : long_words.elements()) {
+        if (!listed.count(word.str())) throw std::invalid_argument("Bundle controls.nonverbal_marks.long_words must be among its words");
     }
 }
 

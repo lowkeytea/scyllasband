@@ -481,7 +481,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
                             const ChunkNoiseFn& chunk_noise) {
     const StreamSettings settings = stream_settings(engine, options);
     if (plan.chunks.empty()) throw std::invalid_argument("Nothing to speak: the text has no words");
-    // Every chain's delivery is checked against the style (rap takes no intensity or pace) before anything is spoken.
+    // Every chain's delivery is checked against the style (rap takes no intensity, and a pace only as a length scale the bundle declares) before anything is spoken.
     for (const PlanChunk& chunk : plan.chunks) style_delivery(engine, options.style, chunk);
     const int64_t mode = engine.speech_style(options.style).first;  // the style's row, for the duration, pitch and flow graphs
     const std::string style_name = unicode::encode(unicode::lower(unicode::strip(unicode::decode(options.style))));

@@ -100,6 +100,28 @@ bool is_punctuation_phone(const std::string& phone) { return punctuation_phones(
 
 bool is_pause_mark(const std::string& phone) { return phone == "<nonverbal>" || phone == "<breath>"; }
 
+bool is_span_mark(const std::string& phone) { return phone == kSpanMark || phone == kSpanLong; }
+
+std::vector<MarkedSpan> span_mark_spans(const std::vector<std::string>& phones) {
+    std::vector<MarkedSpan> out;
+    const std::size_t count = phones.size();
+    std::size_t index = 0;
+    while (index < count) {
+        if (phones[index] != kSpanMark) {
+            ++index;
+            continue;
+        }
+        std::size_t first = index + 1;
+        const bool is_long = first < count && phones[first] == kSpanLong;
+        if (is_long) ++first;
+        std::size_t end = first;
+        while (end < count && phones[end].rfind("<", 0) != 0) ++end;
+        out.push_back({first, end, is_long});
+        index = end;
+    }
+    return out;
+}
+
 std::vector<std::string> mark_sounded_pauses(const std::vector<std::string>& phones, bool last, const std::string& mark, std::vector<int>& moved) {
     std::set<std::size_t> wanted;
     const std::size_t stop = last ? phones.size() : (phones.empty() ? 0 : phones.size() - 1);
@@ -130,7 +152,7 @@ std::vector<int> frames_to_durations(const std::vector<float>& values, const std
         int frames = static_cast<int>(std::nearbyint(std::max(0.0, static_cast<double>(values[i])) * factor));
         if (phones[i] == kSilencePhone) {
             if (floored.count(static_cast<int>(i))) frames = std::max(frames, floor);
-        } else if (is_non_acoustic_modifier(phones[i]) || is_punctuation_pause(phones[i]) || is_pause_mark(phones[i])) {
+        } else if (is_non_acoustic_modifier(phones[i]) || is_punctuation_pause(phones[i]) || is_pause_mark(phones[i]) || is_span_mark(phones[i])) {
             frames = 0;
         } else {
             frames = std::max(1, frames);
@@ -163,7 +185,7 @@ std::vector<int> opening_minimums(const std::vector<std::string>& phones, const 
 std::map<std::string, int64_t> modifier_bits(const std::map<std::string, int>& token_to_id) {
     std::vector<std::pair<int, std::string>> tokens;
     for (const auto& [token, id] : token_to_id) {
-        if (is_non_acoustic_modifier(token) || is_pause_mark(token)) tokens.emplace_back(id, token);
+        if (is_non_acoustic_modifier(token) || is_pause_mark(token) || is_span_mark(token)) tokens.emplace_back(id, token);
     }
     std::stable_sort(tokens.begin(), tokens.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
     std::map<std::string, int64_t> bits;
@@ -252,9 +274,28 @@ FrameEvents frame_events(const std::vector<std::string>& phones, const std::vect
         }
     }
 
+    const bool marked_phones = std::any_of(phones.begin(), phones.end(), is_span_mark);
+    if (marked_phones) {
+        const std::vector<MarkedSpan> marked = span_mark_spans(phones);
+        auto mark = bits.find(kSpanMark), long_mark = bits.find(kSpanLong);
+        if (!marked.empty() && (mark == bits.end() || long_mark == bits.end())) {
+            throw std::invalid_argument("The phones carry non-verbal marks, but the vocabulary's modifier bits do not include them");
+        }
+        std::vector<int64_t> starts(count + 1, 0);
+        for (std::size_t i = 0; i < count; ++i) starts[i + 1] = starts[i] + durations[i];
+        for (const MarkedSpan& span : marked) {
+            const int64_t bit = mark->second | (span.is_long ? long_mark->second : 0);
+            for (int64_t f = starts[span.first]; f < starts[span.end]; ++f) out.modifier[static_cast<std::size_t>(f)] |= bit;
+        }
+    }
+
     const int64_t word_start_id = static_cast<int64_t>(token_to_id.size());
     for (int index : word_starts) {
         if (index < 0 || static_cast<std::size_t>(index) >= count) continue;
+        if (marked_phones && is_span_mark(phones[static_cast<std::size_t>(index)])) {  // a marked word starts on its first phone
+            while (static_cast<std::size_t>(index) < count && is_span_mark(phones[static_cast<std::size_t>(index)])) ++index;
+            if (static_cast<std::size_t>(index) >= count) continue;
+        }
         const Span& span = spans[static_cast<std::size_t>(index)];
         if (span) {
             bool marked = false;

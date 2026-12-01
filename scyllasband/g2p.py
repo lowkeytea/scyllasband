@@ -19,7 +19,7 @@ from pathlib import Path
 import re
 import threading
 import unicodedata
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
@@ -67,6 +67,8 @@ class G2PFrontend:
         # A v5 model was trained on its own phones for non-verbal sounds ("Uh-uh", "Hmm", "Psst"); earlier models were not.
         self.lexicon = Lexicon(self.phone_to_id, bundle_words if isinstance(bundle_words, Mapping) else {},
                                nonverbal=controls.get("graph_input_contract") in GRAPH_CONTRACTS_V5_FAMILY)
+        # Optional (controls.nonverbal_marks): the mark tokens this bundle's model was trained with in front of non-verbal words.
+        self.span_marks = _span_marks(controls.get("nonverbal_marks"), self.phone_to_id)
         boundaries = dict(controls.get("word_boundaries") or {})
         self.word_boundary_symbol = str(boundaries.get("g2p_output_symbol", " "))
         fixed = dict(controls.get("fixed_shapes") or {})
@@ -206,6 +208,11 @@ class G2PFrontend:
         out[: len(sequence)] = sequence
         return out
 
+    def _encodable(self, text: str) -> bool:
+        """Whether the G2P has a symbol for any character of ``text``."""
+        work = text.lower() if bool(self.tokenizer.get("lowercase", True)) else text
+        return any(char in self._symbols for char in work)
+
     def _decode(self, logits: np.ndarray) -> dict[str, Any]:
         pad = int(self.tokenizer.get("phoneme_pad_index", 0))
         end = int(self.tokenizer.get("phoneme_end_index", 0))
@@ -256,7 +263,10 @@ class G2PFrontend:
     def _apply_lexicon(self, prediction: dict[str, Any], *, text: str, language: str, nonverbal: bool = True) -> dict[str, Any]:
         """Replace the phones of lexicon words. When the prediction has one word group per word, each entry replaces its own
         group; otherwise (the G2P joins some function words, "in the" -> ɪnðə) the text between lexicon words is predicted
-        on its own and joined with the entries."""
+        on its own and joined with the entries.
+
+        Where the bundle declares non-verbal marks (``controls.nonverbal_marks``), each listed word also gets its mark in front
+        of its phones, whether or not the lexicon reads it; a marked word is always one word group."""
         tokens = text.split()
         initialisms = has_lowercase(text)
         hits = {}
@@ -266,6 +276,9 @@ class G2PFrontend:
             entry = sounds.get(index) or self.lexicon.lookup(token, language, initialisms=initialisms) or context.get(index)
             if entry:
                 hits[index] = entry
+        marks = self._span_mark_hits(tokens, language) if nonverbal else {}
+        if marks:
+            return self._apply_marked(prediction, tokens, hits, marks, language=language, nonverbal=nonverbal)
         if not hits:
             return prediction
         phones = [str(p) for p in prediction.get("phones", [])]
@@ -301,6 +314,66 @@ class G2PFrontend:
         confidence = min(confidences) if confidences else 1.0
         return dict(prediction, phones=joined, confidence=confidence, lexicon=applied)
 
+    def _span_mark_hits(self, tokens: Sequence[str], language: str) -> dict[int, tuple[str, ...]]:
+        """{token index: mark tokens} for the whitespace tokens that are a word of ``controls.nonverbal_marks``: compared on
+        their ASCII letters alone, lower case ("Uh-huh" is "uhhuh"; each word of "ha ha" is marked on its own)."""
+        marks = self.span_marks
+        if not marks or not span_mark_language(language, marks["languages"]):
+            return {}
+        found = {}
+        for index, token in enumerate(tokens):
+            word = span_mark_word(token)
+            if word in marks["words"]:
+                found[index] = (marks["token"], marks["long_token"]) if word in marks["long_words"] else (marks["token"],)
+        return found
+
+    def _apply_marked(self, prediction: dict[str, Any], tokens: Sequence[str], hits: Mapping[int, Sequence[str]],
+                      marks: Mapping[int, tuple[str, ...]], *, language: str, nonverbal: bool) -> dict[str, Any]:
+        """:meth:`_apply_lexicon` for a segment with marked words: the lexicon entries as there, and each marked word's mark
+        tokens in front of its phones. A marked word the lexicon does not read keeps its predicted phones (one group per
+        word), or is predicted on its own and taken as one word group."""
+        phones = [str(p) for p in prediction.get("phones", [])]
+        words = [index for index, token in enumerate(tokens) if is_word_token(token)]
+        spans = word_spans(phones, WORD_BOUNDARY_MARKER, SILENCE_PHONES)
+        applied = []
+        if len(spans) == len(words):
+            group = {index: k for k, index in enumerate(words)}
+            for index in sorted(set(hits) | set(marks), reverse=True):
+                start, end = spans[group[index]]
+                body = list(hits[index]) if index in hits else phones[start:end]
+                phones[start:end] = [*marks.get(index, ()), *body]
+                if index in hits:
+                    applied.append(dict(word=tokens[index], phones=list(hits[index]), mode="group"))
+            result = dict(prediction, phones=phones)
+            return dict(result, lexicon=applied[::-1]) if applied else result
+        joined: list[str] = []
+        confidences: list[float] = []
+        piece: list[str] = []
+
+        def flush() -> None:
+            if piece and self._encodable(" ".join(piece)):   # words the G2P has no symbols for give no phones, as in the segment
+                part = self._predict_segment(" ".join(piece), language=language, nonverbal=nonverbal)
+                joined.extend(str(p) for p in part.get("phones", []))
+                confidences.append(float(part.get("confidence", 0.0)))
+            piece.clear()
+
+        for index, token in enumerate(tokens):
+            if index not in hits and index not in marks:
+                piece.append(token)
+                continue
+            flush()
+            if index in hits:
+                body = list(hits[index])
+                applied.append(dict(word=token, phones=body, mode="split"))
+            else:
+                alone = self._apply_overrides(self._predict_raw(token, language=language), text=token, language=language)
+                body = [str(p) for p in alone.get("phones", []) if p != WORD_BOUNDARY_MARKER and p not in SILENCE_PHONES]
+                confidences.append(float(alone.get("confidence", 0.0)))
+            joined.extend([WORD_BOUNDARY_MARKER, *marks.get(index, ()), *body, WORD_BOUNDARY_MARKER])
+        flush()
+        result = dict(prediction, phones=joined, confidence=min(confidences) if confidences else 1.0)
+        return dict(result, lexicon=applied) if applied else result
+
     def _repair_terminal_tail(self, prediction: dict[str, Any], *, text: str, language: str) -> dict[str, Any]:
         """Trim a short CTC tail hallucination after a correctly decoded final word."""
         word = _terminal_word(text)
@@ -320,6 +393,39 @@ class G2PFrontend:
         if not removed:
             return prediction
         return dict(prediction, phones=repaired, terminal_tail_repairs=[dict(word=word, phones=list(isolated), removed=removed)])
+
+
+def span_mark_word(token: str) -> str:
+    """The ASCII letters of a whitespace token, lower case: what a word of ``controls.nonverbal_marks`` is compared on."""
+    return "".join(ch.lower() for ch in str(token) if ch.isascii() and ch.isalpha())
+
+
+def _span_marks(spec: Any, phone_to_id: Mapping[str, int]) -> dict[str, Any] | None:
+    """``controls.nonverbal_marks`` as the frontend uses it; None where the bundle has no such key, or has it turned off
+    (``enabled`` false, or a ``default`` other than "typed")."""
+    if spec is None:
+        return None
+    from .events import SPAN_LONG, SPAN_MARK
+    if not isinstance(spec, Mapping) or not isinstance(spec.get("words"), (list, tuple)) or not spec["words"]:
+        raise ValueError("Bundle controls.nonverbal_marks must give marker.token, long.token and words")
+    token, long_token = (str((spec.get(key) or {}).get("token")) if isinstance(spec.get(key), Mapping) else "" for key in ("marker", "long"))
+    if (token, long_token) != (SPAN_MARK, SPAN_LONG) or token not in phone_to_id or long_token not in phone_to_id:
+        raise ValueError(f"Bundle non-verbal marks {token!r} and {long_token!r} must be {SPAN_MARK!r} and {SPAN_LONG!r}, both in its phone vocabulary")
+    words = frozenset(span_mark_word(word) for word in spec["words"]) - {""}
+    long_words = frozenset(span_mark_word(word) for word in spec.get("long_words") or ())
+    if not long_words <= words:
+        raise ValueError("Bundle controls.nonverbal_marks.long_words must be among its words")
+    if spec.get("enabled") is False or str(spec.get("default", "typed")) != "typed":
+        return None
+    languages = spec.get("languages")
+    return dict(token=token, long_token=long_token, words=words, long_words=long_words,
+                languages=None if languages is None else frozenset(str(language).strip().lower().replace("-", "_") for language in languages))
+
+
+def span_mark_language(language: str, languages: frozenset[str] | None) -> bool:
+    """Whether the marks apply to a G2P language: ``languages`` not given, or the language or its base ("en" for "en_us")
+    listed."""
+    return languages is None or language in languages or language.split("_", 1)[0] in languages
 
 
 def punctuated_segments(text: str, *, max_chars: int = DEFAULT_G2P_PHRASE_MAX_CHARS) -> list[tuple[str, list[str]]]:

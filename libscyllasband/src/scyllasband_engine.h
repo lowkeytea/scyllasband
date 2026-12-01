@@ -65,7 +65,7 @@ extern const char* const kGraphContractV4;  // v4: speech and singing
 extern const char* const kGraphContractV5;  // v5: identity vectors, style rows, a pitch-contour prefix and pause marks
 extern const char* const kGraphContractV5_1;  // the same contract under its other name
 extern const char* const kGraphContractV5_2;  // v5 with a decoder that takes pitch and noise, and a contour input on the flow
-bool is_v5_contract(const std::string& contract);  // any contract with the v5 tables (v5, v5_1, v5_2)
+bool is_v5_contract(const std::string& contract);  // any contract with the v5 tables (v5, v5_1, v5_2, v5_3)
 
 // Pitch per latent frame [T] (Hz, all positive) -> pitch per 256-sample block [2T]: block m reads the curve at m / 2 - 0.25
 // latent frames, linear in log Hz between the two neighbouring frames, the ends held (controls.decoders.<name>.f0.speech).
@@ -391,6 +391,7 @@ private:
     void validate() const;
     void validate_v5() const;
     void validate_v5_2() const;
+    void validate_nonverbal_marks(bool required) const;
     // decode() through a decoder that takes pitch and noise.
     std::vector<float> decode_pitched(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     void load_decoders();

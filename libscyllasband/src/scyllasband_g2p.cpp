@@ -1,5 +1,7 @@
 #include "scyllasband_g2p.h"
 
+#include "scyllasband_events.h"
+
 #include <algorithm>
 #include <cmath>
 #include <set>
@@ -164,7 +166,7 @@ G2P::G2P(const std::string& bundle_dir, const Json& manifest, const std::map<std
     // A v5 model was trained on its own phones for non-verbal sounds ("Uh-uh", "Hmm", "Psst"); earlier models were not.
     const std::string contract = controls.get("graph_input_contract").str();
     if (contract == "scyllasband_measured_controls_v5" || contract == "scyllasband_measured_controls_v5_1" ||
-        contract == "scyllasband_measured_controls_v5_2") {
+        contract == "scyllasband_measured_controls_v5_2" || contract == "scyllasband_measured_controls_v5_3") {
         const NonverbalPhoneTable& table = nonverbal_phone_table();
         for (const auto& [word, phones] : table.words) {
             std::vector<std::vector<std::string>> parts(1);
@@ -197,6 +199,44 @@ G2P::G2P(const std::string& bundle_dir, const Json& manifest, const std::map<std
         std::stable_sort(nonverbal_phrases_.begin(), nonverbal_phrases_.end(),
                          [](const auto& a, const auto& b) { return a.first.size() > b.first.size(); });
         nonverbal_languages_.insert(table.locales.begin(), table.locales.end());
+    }
+    // Optional (controls.nonverbal_marks): the mark tokens this bundle's model was trained with in front of non-verbal words;
+    // no marks where the bundle turns them off (enabled false, or a default other than "typed").
+    const Json& marks = controls.get("nonverbal_marks");
+    if (!marks.is_null()) {
+        if (!marks.is_object() || !marks.get("words").is_array() || marks.get("words").size() == 0) {
+            throw std::invalid_argument("Bundle controls.nonverbal_marks must give marker.token, long.token and words");
+        }
+        const std::string mark = marks.get("marker").get("token").str(), long_mark = marks.get("long").get("token").str();
+        if (mark != kSpanMark || long_mark != kSpanLong || !phone_to_id_.count(mark) || !phone_to_id_.count(long_mark)) {
+            throw std::invalid_argument("Bundle non-verbal marks '" + mark + "' and '" + long_mark + "' must be '" + kSpanMark + "' and '" + kSpanLong +
+                                        "', both in its phone vocabulary");
+        }
+        std::set<std::string> words, long_words;
+        for (const Json& word : marks.get("words").elements()) {
+            const std::string letters = span_mark_word(decode(word.str()));
+            if (!letters.empty()) words.insert(letters);
+        }
+        for (const Json& word : marks.get("long_words").elements()) {
+            const std::string letters = span_mark_word(decode(word.str()));
+            if (!words.count(letters)) throw std::invalid_argument("Bundle controls.nonverbal_marks.long_words must be among its words");
+            long_words.insert(letters);
+        }
+        const bool off = (marks.has("enabled") && !marks.get("enabled").boolean(true)) || marks.get("default").str("typed") != "typed";
+        if (!off) {
+            span_mark_ = mark;
+            span_long_ = long_mark;
+            span_words_ = std::move(words);
+            span_long_words_ = std::move(long_words);
+            if (!marks.get("languages").is_null()) {
+                span_all_languages_ = false;
+                for (const Json& language : marks.get("languages").elements()) {
+                    std::string normalized = encode(lower(strip(decode(language.str()))));
+                    std::replace(normalized.begin(), normalized.end(), '-', '_');
+                    span_languages_.insert(normalized);
+                }
+            }
+        }
     }
     if (assets.has("g2p_phoneme_dict")) {
         try {
@@ -586,6 +626,29 @@ std::map<std::size_t, std::vector<std::string>> G2P::context_hits(const std::vec
     return found;
 }
 
+std::string span_mark_word(const Text& token) {
+    std::string out;
+    for (char32_t c : token) {
+        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        if (c >= 'a' && c <= 'z') out.push_back(static_cast<char>(c));
+    }
+    return out;
+}
+
+std::map<std::size_t, std::vector<std::string>> G2P::span_mark_hits(const std::vector<Text>& tokens, const std::string& language) const {
+    std::map<std::size_t, std::vector<std::string>> found;
+    // "en" covers "en_us" and "en_gb" (g2p.py span_mark_language)
+    if (span_words_.empty() || (!span_all_languages_ && !span_languages_.count(language) && !span_languages_.count(language.substr(0, language.find('_'))))) {
+        return found;
+    }
+    for (std::size_t i = 0; i < tokens.size(); ++i) {
+        const std::string word = span_mark_word(tokens[i]);
+        if (!span_words_.count(word)) continue;
+        found[i] = span_long_words_.count(word) ? std::vector<std::string>{span_mark_, span_long_} : std::vector<std::string>{span_mark_};
+    }
+    return found;
+}
+
 void G2P::apply_lexicon(Prediction& prediction, const Text& text, const std::string& language, bool nonverbal) {
     std::vector<Text> tokens = split_whitespace(text);
     bool mixed_case = std::any_of(text.begin(), text.end(), [](char32_t c) { return c >= 'a' && c <= 'z'; });  // lexicon.has_lowercase
@@ -600,7 +663,14 @@ void G2P::apply_lexicon(Prediction& prediction, const Text& text, const std::str
             hits[i] = rule->second;
         }
     }
-    if (hits.empty()) return;
+    // g2p.py _apply_marked: a word of controls.nonverbal_marks gets its marks in front of its phones, whether or not the
+    // lexicon reads it; a marked word is always one word group.
+    const std::map<std::size_t, std::vector<std::string>> marks =
+        nonverbal ? span_mark_hits(tokens, language) : std::map<std::size_t, std::vector<std::string>>{};
+    if (hits.empty() && marks.empty()) return;
+    std::set<std::size_t> touched;
+    for (const auto& item : hits) touched.insert(item.first);
+    for (const auto& item : marks) touched.insert(item.first);
     std::vector<std::size_t> words;
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         if (has_alnum(tokens[i])) words.push_back(i);
@@ -620,11 +690,16 @@ void G2P::apply_lexicon(Prediction& prediction, const Text& text, const std::str
     if (spans.size() == words.size()) {
         std::map<std::size_t, std::size_t> group;
         for (std::size_t k = 0; k < words.size(); ++k) group[words[k]] = k;
-        for (auto it = hits.rbegin(); it != hits.rend(); ++it) {
-            auto [s, e] = spans[group.at(it->first)];
-            prediction.phones.erase(prediction.phones.begin() + static_cast<std::ptrdiff_t>(s),
-                                    prediction.phones.begin() + static_cast<std::ptrdiff_t>(e));
-            prediction.phones.insert(prediction.phones.begin() + static_cast<std::ptrdiff_t>(s), it->second.begin(), it->second.end());
+        for (auto it = touched.rbegin(); it != touched.rend(); ++it) {
+            auto [s, e] = spans[group.at(*it)];
+            if (auto hit = hits.find(*it); hit != hits.end()) {
+                prediction.phones.erase(prediction.phones.begin() + static_cast<std::ptrdiff_t>(s),
+                                        prediction.phones.begin() + static_cast<std::ptrdiff_t>(e));
+                prediction.phones.insert(prediction.phones.begin() + static_cast<std::ptrdiff_t>(s), hit->second.begin(), hit->second.end());
+            }
+            if (auto mark = marks.find(*it); mark != marks.end()) {
+                prediction.phones.insert(prediction.phones.begin() + static_cast<std::ptrdiff_t>(s), mark->second.begin(), mark->second.end());
+            }
         }
         return;
     }
@@ -638,20 +713,41 @@ void G2P::apply_lexicon(Prediction& prediction, const Text& text, const std::str
             if (k) part_text += U" ";
             part_text += piece[k];
         }
+        piece.clear();
+        if (!marks.empty()) {  // beside a marked word: words the G2P has no symbols for give no phones, as in the segment
+            const Text work = lowercase_ ? lower(part_text) : part_text;
+            std::string key;
+            const bool encodable = std::any_of(work.begin(), work.end(), [&](char32_t cp) {
+                key.clear();
+                append_utf8(key, cp);
+                return text_symbols_.count(key) > 0;
+            });
+            if (!encodable) return;
+        }
         Prediction part = predict_segment(part_text, language, nonverbal);
         joined.insert(joined.end(), part.phones.begin(), part.phones.end());
         confidences.push_back(part.confidence);
-        piece.clear();
     };
     for (std::size_t i = 0; i < tokens.size(); ++i) {
         auto hit = hits.find(i);
-        if (hit == hits.end()) {
+        auto mark = marks.find(i);
+        if (hit == hits.end() && mark == marks.end()) {
             piece.push_back(tokens[i]);
             continue;
         }
         flush();
         joined.push_back(kWordBoundary);
-        joined.insert(joined.end(), hit->second.begin(), hit->second.end());
+        if (mark != marks.end()) joined.insert(joined.end(), mark->second.begin(), mark->second.end());
+        if (hit != hits.end()) {
+            joined.insert(joined.end(), hit->second.begin(), hit->second.end());
+        } else {  // a marked word the lexicon does not read: predicted on its own, one word group
+            Prediction alone = predict_raw(tokens[i], language);
+            apply_overrides(alone, tokens[i], language);
+            for (const std::string& phone : alone.phones) {
+                if (phone != kWordBoundary && !is_silence(phone)) joined.push_back(phone);
+            }
+            confidences.push_back(alone.confidence);
+        }
         joined.push_back(kWordBoundary);
     }
     flush();

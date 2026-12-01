@@ -56,7 +56,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 import numpy as np
 
-from .contract import (CONTOUR_INPUT, DELIVERY_MODE_INPUT, GRAPH_CONTRACTS, GRAPH_CONTRACTS_V5_FAMILY, GRAPH_CONTRACT_V4, GRAPH_CONTRACT_V5_2,
+from .contract import (CONTOUR_INPUT, DELIVERY_MODE_INPUT, GRAPH_CONTRACTS, GRAPH_CONTRACTS_V5_FAMILY, GRAPH_CONTRACT_V4, GRAPH_CONTRACTS_V5_2,
                        IDENTITY_INPUT, STYLE_INPUT)
 from .events import frame_events, frames_to_durations, modifier_bits, opening_minimums
 from .g2p_phrases import is_non_acoustic_phone_modifier
@@ -501,7 +501,7 @@ class Engine:
         # sounded-pause mark by default (controls.pause_marks).
         self.v5 = self.graph_contract in GRAPH_CONTRACTS_V5_FAMILY
         # v5_2: the flow also takes the sung contour (zeros for speech), and the decoder takes pitch and noise.
-        self.v5_2 = self.graph_contract == GRAPH_CONTRACT_V5_2
+        self.v5_2 = self.graph_contract in GRAPH_CONTRACTS_V5_2
         # v4 and v5 flows take the delivery mode id on every call (the spoken row for speech); v3 flows have no such input.
         self.feeds_delivery_mode = self.graph_contract == GRAPH_CONTRACT_V4 or self.v5
         self.identity: dict[int, np.ndarray] = {}
@@ -613,6 +613,13 @@ class Engine:
         self.pitch_steps = int(self.pitch.get("steps", {}).get("default", 4))
         self.pitch_context = str(self.pitch.get("context_encoder", "pitch_context_encoder"))
         self.bits = modifier_bits(self.phone_to_id)
+        # Optional (controls.nonverbal_marks): where the manifest states the marks' modifier bits, they are the vocabulary's.
+        for key in ("marker", "long"):
+            mark = (controls.get("nonverbal_marks") or {}).get(key)
+            token = str(mark.get("token")) if isinstance(mark, Mapping) else ""
+            if token in self.bits and mark.get("modifier_bit") is not None and self.bits[token] != int(mark["modifier_bit"]):
+                raise ValueError(f"Bundle non-verbal mark {token!r} states modifier bit {mark['modifier_bit']}, "
+                                 f"but the phone vocabulary gives it {self.bits[token]}")
         if self.v5:
             table = json.loads((self.bundle_dir / assets["voice_identity"]).read_text(encoding="utf-8"))
             dim = int(table["dim"])

@@ -30,6 +30,9 @@ struct Phonemized {
     Json terminal_tail_repairs{Json::Array{}};
 };
 
+// The ASCII letters of a whitespace token, lower case: what a word of controls.nonverbal_marks is compared on (g2p.py).
+std::string span_mark_word(const Text& token);
+
 class G2P {
 public:
     int64_t text_pad() const { return text_pad_; }
@@ -64,6 +67,8 @@ private:
     // Lexicon.context_hits: {token index: phones} for the whitespace tokens of one phrase that a context entry reads (French
     // numbers: "vingt" in "vingt deux", a final "huit").
     std::map<std::size_t, std::vector<std::string>> context_hits(const std::vector<Text>& tokens, const std::string& language) const;
+    // g2p.py _span_mark_hits: {token index: mark tokens} for the whitespace tokens that are a word of controls.nonverbal_marks.
+    std::map<std::size_t, std::vector<std::string>> span_mark_hits(const std::vector<Text>& tokens, const std::string& language) const;
     void apply_lexicon(Prediction& prediction, const Text& text, const std::string& language, bool nonverbal);
     std::vector<int64_t> encode_text(const Text& text, const std::string& language) const;
 
@@ -86,6 +91,11 @@ private:
     std::map<std::string, std::vector<std::vector<std::string>>> nonverbal_;
     std::vector<std::pair<std::vector<Text>, std::string>> nonverbal_phrases_;
     std::set<std::string> nonverbal_languages_;
+    // controls.nonverbal_marks (optional): the mark tokens, the words that take them (ASCII letters, lower case), the long
+    // spellings among them, and the G2P languages the marks apply to (all when the bundle lists none).
+    std::string span_mark_, span_long_;
+    std::set<std::string> span_words_, span_long_words_, span_languages_;
+    bool span_all_languages_ = true;
     std::map<std::string, int64_t> text_symbols_;
     std::map<int64_t, std::string> phoneme_symbols_;
     std::string word_boundary_symbol_ = " ";

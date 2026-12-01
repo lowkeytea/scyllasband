@@ -1,6 +1,6 @@
 /*
- * Scylla's Band native runtime: text-to-speech for scyllasband_measured_controls_v3, _v4 and _v5 bundles (_v5, _v5_1 and
- * _v5_2), and singing from a melody score on the bundles that sing (scyllasband_sing, scyllasband_sing_stream).
+ * Scylla's Band native runtime: text-to-speech for scyllasband_measured_controls_v3, _v4 and _v5 bundles (_v5, _v5_1,
+ * _v5_2 and _v5_3), and singing from a melody score on the bundles that sing (scyllasband_sing, scyllasband_sing_stream).
  *
  * One graph backend is linked into each build: ONNX Runtime (bundle flavor "onnx"), LiteRT ("litert"), or on Apple
  * platforms Core ML and Core AI ("coreml", iOS 18 / macOS 15; "coreai", iOS 27 / macOS 27). scyllasband_backend() names it.
