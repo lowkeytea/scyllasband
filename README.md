@@ -53,7 +53,7 @@ The model is downloaded from [`spybyscript/scyllasband`](https://huggingface.co/
 
 | Control | Range | Default | Effect |
 | --- | --- | --- | --- |
-| Intensity | −2 to 2 | 0 | Calm (negative) to intense (positive): how much the voice puts into the line |
+| Intensity | −2 to 2 unless the model sets another range | 0 | Calm (negative) to intense (positive): how much the voice puts into the line |
 | Pace | −2 to 2 | 0 | Slower (negative) to faster (positive): the words and the pauses between them |
 | Pitch | −2 to 2 | 0 | Shifts the voice's pitch, in semitones |
 
@@ -94,7 +94,7 @@ python -m scyllasband plan --voice scylla "Print the sentence plan as JSON."
 | Option | Default | Effect |
 | --- | --- | --- |
 | `--voice`, `--language` | `scylla`, the voice's English | Voice and locale; `en` picks the voice's own English |
-| `--intensity`, `--pace`, `--pitch` | the voice's own | Delivery controls, −2 to 2 (see [Delivery controls](#delivery-controls)) |
+| `--intensity`, `--pace`, `--pitch` | the voice's own | Delivery controls, −2 to 2 unless the model sets another range (see [Delivery controls](#delivery-controls)) |
 | `--delivery` | the voice's own | The same as one string, e.g. `intensity=1,pace=-0.5,pitch=0` |
 | `--speed` | 1.0 | A plain time stretch on top of pace; 1.2 is 20% faster |
 | `--steps`, `--sampler` | 4, `euler` | Flow sampling. The flow is trained for few-step sampling, so Euler with 4 steps (four model evaluations) is the default. Heun evaluates the model twice per step: `--sampler heun --steps 8` costs four times as much and sounds slightly sharper. Fewer steps are faster still; listen when trading quality for speed |

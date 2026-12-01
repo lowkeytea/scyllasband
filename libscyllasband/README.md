@@ -172,6 +172,13 @@ and intensity is still refused. `speed` is a separate factor on every style: the
 Where a bundle declares `controls.delivery.intensity_scale` (`default` and per-voice `voices`), a request's intensity is
 multiplied by the voice's scale on its way to the graphs; the ranges and defaults that `scyllasband_voices_json` reports,
 and the delivery a request gives, keep their own units.
+A bundle that declares `scyllasband_measured_controls_v5_3` has the same graphs and keys and also
+`controls.nonverbal_marks`: in front of the phones of each typed word of its `words` list ("oh", "ugh", "hmm", each word
+of "ha ha") the phone sequence gets the bundle's marker token, followed by its long token for a word of `long_words`
+("ohh"). Words are compared on their letters alone, lower case, as the text reaches the G2P. The two tokens own no
+frames and are not counted as spoken phones; the flow and pitch graphs see them as modifier-event bits on the frames of
+the marked word. `languages` limits the marks to those languages, and sung lyrics take none. Spellings outside the list
+(a stretched "ohhhh") are read as ordinary words.
 `scyllasband/contract.py` describes each key. Bundles under the earlier contracts are read and rendered as before.
 
 A decoder that takes pitch and noise can also decode in windows (`controls.decoders.<name>.window`, as for BigVGAN
