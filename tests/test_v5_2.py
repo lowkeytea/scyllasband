@@ -400,8 +400,9 @@ class SpeechV52Test(unittest.TestCase):
                               rng=np.random.default_rng(0))
         self.assertEqual(audio.shape, (14 * HOP,))
         self.assertTrue(all(c["name"] == "vocoder_8" for c in _calls(engine, "vocoder")))
+        plain = _engine(mutate=lambda manifest: window_only(manifest, window=False))   # kept: the engine owns its bundle folder
         with self.assertRaisesRegex(BundleError, "vocoder"):   # without the window every bucket names its decoder
-            validate_bundle_layout(_engine(mutate=lambda manifest: window_only(manifest, window=False)).bundle_dir)
+            validate_bundle_layout(plain.bundle_dir)
 
     def test_a_join_without_the_render_fades_out(self):
         blend = JoinBlend(4, 2)
