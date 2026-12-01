@@ -11,6 +11,7 @@ change. A change of voice or language, or a requested pause between chains, star
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field
+import math
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -118,6 +119,9 @@ def plan_records(records: Sequence[Mapping[str, Any]], *, resolve_language, norm
     return plan
 
 
+_ANY_RANGE = {key: (-math.inf, math.inf) for key in CONTROLS}
+
+
 def normalize_request(record: Mapping[str, Any]) -> dict[str, Any] | None:
     """A record's delivery: intensity, pace and pitch from its own fields or from its ``delivery`` (a mapping or
     "intensity=1,pace=-0.5,pitch=0"), each None for the voice's default; None when nothing is set."""
@@ -129,7 +133,7 @@ def normalize_request(record: Mapping[str, Any]) -> dict[str, Any] | None:
         if value is not None:
             raise ValueError("Give intensity / pace / pitch either as fields or as a delivery, not both")
         value = fields
-    resolved = resolve_delivery(value)
+    resolved = resolve_delivery(value, _ANY_RANGE)     # parsed here; the model's own ranges are applied when the request is rendered
     return None if all(v is None for v in resolved.values()) else resolved
 
 

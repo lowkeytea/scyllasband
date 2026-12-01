@@ -562,6 +562,13 @@ class DeliveryTest(unittest.TestCase):
         for low, high in DEFAULT_RANGES.values():
             self.assertTrue(low <= 0.0 <= high)
 
+    def test_a_planned_request_keeps_its_value_for_the_bundle_ranges(self):
+        from scyllasband.planner import normalize_request
+        planned = normalize_request(dict(intensity=3, pace=-5))
+        self.assertEqual(planned, dict(intensity=3.0, pace=-5.0, pitch=None))
+        self.assertEqual(resolve_delivery(planned), dict(intensity=2.0, pace=-2.0, pitch=None))
+        self.assertEqual(resolve_delivery(planned, ranges=dict(intensity=[-3, 3]))["intensity"], 3.0)
+
     def test_v2_axes_and_unknown_keys_are_rejected(self):
         for spec in ("energy=2", "tension=2,pace=1", {"whisper": False}, {"emotion": "joy"}):
             with self.assertRaisesRegex(ValueError, "intensity, pace and pitch"):
