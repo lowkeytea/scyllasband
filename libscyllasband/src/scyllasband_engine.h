@@ -330,6 +330,9 @@ public:
     // holds what it holds without a request.
     void without_controls(DeliveryTensors& delivery, const std::string& voice, bool pace_given) const;
     bool style_pace_scales() const { return duration_pace_uncontrolled_; }
+    // The speech styles a request may give a pace in: every style trained with intensity and pace, and a style trained
+    // without them where its pace scales its durations (style_pace_scales()). In speech_styles() order.
+    std::vector<std::string> speech_styles_with_pace() const;
     // {"ranges": {control: [low, high]}, "defaults": {voice: {control: value}}, "units": {...}}.
     Json delivery_info() const;
     // Pitch contour [2, frames] -> the flow's melody input [frames, 3] (pitch shifted and soft-limited, voicing, flag).

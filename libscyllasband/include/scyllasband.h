@@ -129,7 +129,9 @@ SCYLLASBAND_API void scyllasband_runtime_destroy(ScyllasBandRuntime* runtime);
    "graph_contract", "speech_styles": [style] (what scyllasband_synthesize_records_style_stream may speak in; "spoken" on
    every bundle), "speech_styles_without_controls": [style] (the speech styles trained with neither intensity nor pace: a
    record in one of them that sets either is refused, but for a pace on a bundle that takes it as a scale of the style's
-   durations, the scale of controls.delivery.duration_pace_default with uncontrolled_styles; a pitch shift is fine), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
+   durations, the scale of controls.delivery.duration_pace_default with uncontrolled_styles; a pitch shift is fine),
+   "speech_styles_with_pace": [style] (the speech styles a record may give a pace in: every style trained with intensity and
+   pace, and those of speech_styles_without_controls on a bundle that scales their durations by it), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
    scyllasband_set_creak_rule), "edge_silence": {"default": true or false, "styles": [style]} (only on a bundle that declares
    an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "style_modes": {style: mode} (the mode each
    score style sings in; styles that share a mode are names of one style), "decoders", "default_decoder", "sampler", "steps", "guidance",

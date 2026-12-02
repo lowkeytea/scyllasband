@@ -1717,6 +1717,9 @@ void v5_2_suite(const Json& fixture) {
                          resolved.get("intensity").is_null() && resolved.get("pace").is_null() == (c.delivery == nullptr);
         }
         expect(scaled_rap, "the pace of a style without controls scales its durations where the bundle declares it");
+        expect(rap->speech_styles_with_pace() == std::vector<std::string>({"spoken", "rap"}) &&
+                   spoken->speech_styles_with_pace() == std::vector<std::string>({"spoken"}),
+               "a style without controls takes a pace only where the bundle scales its durations by it");
         auto refused = [&](Engine& with, const char* delivery) {
             chunk.delivery = Delivery::parse(delivery);
             try {

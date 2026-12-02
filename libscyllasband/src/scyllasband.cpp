@@ -182,6 +182,7 @@ ScyllasBandStatus scyllasband_runtime_create(const ScyllasBandRuntimeOptions* op
             if (!engine.speech_style(style).second) without_controls.push_back(style);
         }
         info.set("speech_styles_without_controls", Json::array_of(without_controls));
+        info.set("speech_styles_with_pace", Json::array_of(engine.speech_styles_with_pace()));
         if (engine.creak_rule()) {
             Json creak{Json::Object{}};
             creak.set("default", Json(engine.creak_rule()->on_by_default));

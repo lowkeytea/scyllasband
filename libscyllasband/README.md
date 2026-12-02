@@ -167,7 +167,7 @@ carries a `scale` (`{"per_unit": ...}`), the duration graph takes the pace slot 
 predicts for speech are multiplied by exp(`per_unit` x pace) before rounding; pauses follow `controls.pace_pauses` as
 before. With `"uncontrolled_styles": true` inside `scale`, a request in a style listed under
 `speech_styles_without_controls` may give a pace: it scales that style's durations in the same way and reaches no graph,
-and intensity is still refused. `speed` is a separate factor on every style: the predicted frames are multiplied by
+and intensity is still refused. `scyllasband_voices_json` lists the styles that take a pace as `speech_styles_with_pace`. `speed` is a separate factor on every style: the predicted frames are multiplied by
 1 / speed and by the pace's scale together, then rounded.
 Where a bundle declares `controls.delivery.intensity_scale` (`default` and per-voice `voices`), a request's intensity is
 multiplied by the voice's scale on its way to the graphs; the ranges and defaults that `scyllasband_voices_json` reports,

@@ -1013,6 +1013,14 @@ void Engine::without_controls(DeliveryTensors& delivery, const std::string& voic
     delivery.values[1] = delivery_tensors(voice, Delivery{}).values[1];
 }
 
+std::vector<std::string> Engine::speech_styles_with_pace() const {
+    std::vector<std::string> out;
+    for (const std::string& style : speech_styles_) {
+        if (speech_style(style).second || duration_pace_uncontrolled_) out.push_back(style);
+    }
+    return out;
+}
+
 double Engine::duration_pace(const DeliveryTensors& delivery) const {
     if (delivery.present[1]) return static_cast<double>(delivery.values[1]) * z_scale_;
     return delivery.style_pace_set ? static_cast<double>(delivery.style_pace) * z_scale_ : 0.0;
