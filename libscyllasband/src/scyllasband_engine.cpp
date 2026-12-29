@@ -571,10 +571,48 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
             ranges_[i][1] = range.elements()[1].num(ranges_[i][1]);
         }
     }
+    const Json& slots = delivery.get("layout").get("slots");
+    for (std::size_t i = 0; i < 2; ++i) {
+        ExtraControl& control = extra_controls_[i];
+        const Json& slot = slots.get(kDeliveryExtraControls[i]);
+        if (slot.is_object()) {
+            control.declared = true;
+            control.place = static_cast<int>(slot.get("place").integer(-1));
+            control.scale = slot.get("z_scale").num(0.0);
+            control.limit = slot.get("graph_limit").is_number() ? slot.get("graph_limit").num() : slot.get("z_limit").num(0.0);
+            for (const Json& item : slot.get("languages").elements()) {
+                std::string language = unicode::encode(unicode::lower(unicode::strip(unicode::decode(item.str()))));
+                std::replace(language.begin(), language.end(), '-', '_');
+                control.languages.push_back(language);
+            }
+            const bool taken = i == 1 && extra_controls_[0].declared && extra_controls_[0].place == control.place;
+            if (taken || control.place < 2 || control.place > 4 || !(control.scale > 0.0) || !(control.limit > 0.0) ||
+                control.limit / control.scale > 0.5 + 1e-9) {
+                throw std::invalid_argument("controls.delivery.layout: a further control needs a place of its own from 2 to 4 and a limit that packs within 0.5");
+            }
+            control.low = -control.limit;
+            control.high = control.limit;
+        }
+        const Json& range = delivery.get("ranges").get(kDeliveryExtraControls[i]);
+        if (range.size() == 2) {
+            control.low = range.elements()[0].num(control.low);
+            control.high = range.elements()[1].num(control.high);
+        }
+    }
     for (const auto& [voice_id, values] : delivery.get("defaults").items()) {
         std::array<double, 3> defaults{};
         for (std::size_t i = 0; i < 3; ++i) defaults[i] = values.get(kDeliveryControls[i]).num(0.0);
         voice_defaults_[voice_id] = defaults;
+        std::array<std::optional<double>, 2> further{};
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (!values.get(kDeliveryExtraControls[i]).is_number()) continue;
+            if (!extra_controls_[i].declared) {
+                throw std::invalid_argument("controls.delivery.defaults gives " + voice_id + " a " + kDeliveryExtraControls[i] +
+                                            " the bundle does not declare (controls.delivery.layout)");
+            }
+            further[i] = values.get(kDeliveryExtraControls[i]).num();
+        }
+        if (further[0] || further[1]) voice_extra_defaults_[voice_id] = further;
     }
     pace_pause_per_sd_ = controls.get("pace_pauses").get("per_sd").num(0.0);
     const Json& pitch = controls.get("pitch");
@@ -980,6 +1018,26 @@ DeliveryTensors Engine::delivery_tensors(const std::string& voice_id, const Deli
     }
     // The intensity slot holds the intensity times the voice's scale (controls.delivery.intensity_scale); `resolved` keeps
     // the request's own values.
+    // A further control: the request (clamped) or the voice's default, else unset; refused where the bundle has no place for it.
+    std::array<std::optional<double>, 2> further{};
+    auto further_default = voice_extra_defaults_.find(voice_id);
+    std::string unknown;
+    int unknown_count = 0;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const ExtraControl& control = extra_controls_[i];
+        if (delivery.extra[i]) {
+            further[i] = std::min(std::max(*delivery.extra[i], control.low), control.high);
+        } else if (further_default != voice_extra_defaults_.end()) {
+            further[i] = further_default->second[i];
+        }
+        if (further[i] && !control.declared) {
+            unknown += (unknown.empty() ? "" : " and ") + std::string(kDeliveryExtraControls[i]);
+            ++unknown_count;
+        }
+    }
+    if (unknown_count) {
+        throw std::invalid_argument("This model does not take " + unknown + "; leave " + (unknown_count == 1 ? "it" : "them") + " unset");
+    }
     auto scaled = intensity_scales_.find(voice_id);
     const double graph[2] = {value[0] * (scaled != intensity_scales_.end() ? scaled->second : intensity_scale_default_), value[1]};
     DeliveryTensors out{};
@@ -987,41 +1045,73 @@ DeliveryTensors Engine::delivery_tensors(const std::string& voice_id, const Deli
         out.values[i] = static_cast<float>(std::min(std::max(graph[i], -z_limit_), z_limit_) / z_scale_);
         out.present[i] = 1;
     }
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (!further[i]) continue;
+        const ExtraControl& control = extra_controls_[i];
+        out.values[control.place] = static_cast<float>(std::min(std::max(*further[i], -control.limit), control.limit) / control.scale);
+        out.present[control.place] = 1;
+    }
     out.pitch = value[2];
     if (resolved) {
         Json json{Json::Object{}};
         for (std::size_t i = 0; i < 3; ++i) json.set(kDeliveryControls[i], Json(value[i]));
+        for (std::size_t i = 0; i < 2; ++i) {
+            if (further[i]) json.set(kDeliveryExtraControls[i], Json(*further[i]));
+        }
         *resolved = std::move(json);
     }
     return out;
 }
 
+bool Engine::control_given(std::size_t index, const std::string& language) const {
+    const std::vector<std::string>& listed = extra_controls_[index].languages;
+    return listed.empty() || std::any_of(listed.begin(), listed.end(), [&](const std::string& item) {
+        return language == item || language.rfind(item + "_", 0) == 0;
+    });
+}
+
 Json Engine::delivery_info() const {
     Json ranges{Json::Object{}}, defaults{Json::Object{}}, units{Json::Object{}};
     for (std::size_t i = 0; i < 3; ++i) ranges.set(kDeliveryControls[i], Json(Json::Array{Json(ranges_[i][0]), Json(ranges_[i][1])}));
+    Json languages{Json::Object{}};
+    for (std::size_t i = 0; i < 2; ++i) {   // a further control is listed only where the bundle declares it
+        const ExtraControl& control = extra_controls_[i];
+        if (!control.declared) continue;
+        ranges.set(kDeliveryExtraControls[i], Json(Json::Array{Json(control.low), Json(control.high)}));
+        if (!control.languages.empty()) languages.set(kDeliveryExtraControls[i], Json::array_of(control.languages));
+    }
     for (const Voice& v : voices_) {
         Json value{Json::Object{}};
         auto found = voice_defaults_.find(v.id);
         for (std::size_t i = 0; i < 3; ++i) value.set(kDeliveryControls[i], Json(found != voice_defaults_.end() ? found->second[i] : 0.0));
+        auto further = voice_extra_defaults_.find(v.id);
+        for (std::size_t i = 0; i < 2 && further != voice_extra_defaults_.end(); ++i) {
+            if (further->second[i]) value.set(kDeliveryExtraControls[i], Json(*further->second[i]));
+        }
         defaults.set(v.id, value);
     }
     units.set("intensity", Json("sd"));
     units.set("pace", Json("sd"));
     units.set("pitch", Json("semitones"));
+    if (extra_controls_[0].declared) units.set("side", Json("side"));
+    if (extra_controls_[1].declared) units.set("pitch_height", Json("sd"));
     Json out{Json::Object{}};
     out.set("ranges", ranges);
     out.set("defaults", defaults);
     out.set("units", units);
+    if (languages.size()) out.set("languages", languages);
     return out;
 }
 
 void Engine::target_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const {
     int spoken = 0;
     for (const std::string& phone : phones) spoken += phone.rfind("<", 0) != 0 && !is_non_acoustic_modifier(phone);
+    const bool few = spoken < min_spoken_phones_;
     for (int i = 0; i < 5; ++i) {
         values[i] = delivery.values[i];
-        present[i] = spoken < min_spoken_phones_ ? 0 : delivery.present[i];
+        present[i] = few ? 0 : delivery.present[i];
     }
+    if (few && extra_controls_[0].declared) present[extra_controls_[0].place] = delivery.present[extra_controls_[0].place];
 }
 
 void Engine::duration_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const {

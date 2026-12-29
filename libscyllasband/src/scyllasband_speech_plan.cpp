@@ -17,8 +17,7 @@ Json PlanChunk::to_json() const {
     out.set("chain_id", Json(chain_id));
     out.set("voice", Json(voice));
     out.set("language", Json(language));
-    const bool unset = std::none_of(delivery.controls.begin(), delivery.controls.end(), [](const auto& v) { return v.has_value(); });
-    out.set("delivery", unset ? Json() : delivery.to_json());   // as the Python plan: null when nothing is set
+    out.set("delivery", delivery.unset() ? Json() : delivery.to_json());   // as the Python plan: null when nothing is set
     out.set("text", Json(text));
     out.set("source_text", Json(source_text));
     out.set("paragraph_end", Json(paragraph_end));
@@ -57,7 +56,8 @@ Delivery record_delivery(const Json& record) {
     Json value = record.get("delivery");
     Json fields{Json::Object{}};
     bool any = false;
-    for (const char* key : kDeliveryControls) {
+    for (std::size_t index = 0; index < 5; ++index) {
+        const char* key = index < 3 ? kDeliveryControls[index] : kDeliveryExtraControls[index - 3];
         if (!record.get(key).is_null()) {
             fields.set(key, record.get(key));
             any = true;

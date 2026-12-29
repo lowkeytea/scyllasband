@@ -293,6 +293,10 @@ Target next_target(Engine& engine, ChainStream& stream, std::size_t start, bool 
         measured.emplace(end, target);
         return target;
     };
+    const std::size_t least = static_cast<std::size_t>(std::max<int64_t>(0, engine.min_target_phones()));
+    auto keeps = [&](std::size_t end) {  // an end the phone minimum leaves standing
+        return least == 0 || stream.at_end(end) || (stream.spoken_phones(start, end) >= least && !stream.short_rest(end, least));
+    };
     std::size_t window = first ? kFirstWindowPhones : kWindowPhones;
     std::vector<TargetCandidate> stops;
     while (true) {
@@ -315,20 +319,20 @@ Target next_target(Engine& engine, ChainStream& stream, std::size_t start, bool 
             for (; position <= stop.index; ++position) reach += measured.durations[position - start];
             stop.frames = reach;
         }
-        // The first target widens its window until a sentence end past the minimum is in view.
+        // The first target widens its window until a sentence end past the minimum, one the phone minimum leaves standing,
+        // is in view: without the last condition a short opening sentence ended the search, was then removed for being
+        // too few phones, and the target was cut at a comma further on with the rest of its sentence still unread.
         if (!first || window >= kWindowPhones || stream.at_end(stops.back().index) ||
-            std::any_of(stops.begin(), stops.end(), [&](const TargetCandidate& c) { return ends_sentence(c.kind) && c.frames >= shortest; })) {
+            std::any_of(stops.begin(), stops.end(),
+                        [&](const TargetCandidate& c) { return ends_sentence(c.kind) && c.frames >= shortest && keeps(c.index); })) {
             break;
         }
         window *= 2;
     }
-    const std::size_t least = static_cast<std::size_t>(std::max<int64_t>(0, engine.min_target_phones()));
     if (least > 0) {  // no end that makes this target, or leaves the chain's last one, a few phones long
         std::vector<TargetCandidate> enough;
         for (const TargetCandidate& stop : stops) {
-            if (stream.at_end(stop.index) || (stream.spoken_phones(start, stop.index) >= least && !stream.short_rest(stop.index, least))) {
-                enough.push_back(stop);
-            }
+            if (keeps(stop.index)) enough.push_back(stop);
         }
         if (enough.empty()) enough.push_back(stops.back());
         for (TargetCandidate& stop : enough) stop.kind = stream.cuts().at(stop.index);  // looking ahead may have joined a sentence on
@@ -379,11 +383,39 @@ std::vector<TargetCandidate> only(const std::vector<TargetCandidate>& candidates
 
 DeliveryTensors style_delivery(const Engine& engine, const std::string& style, const PlanChunk& chunk, Json* resolved) {
     DeliveryTensors delivery = engine.delivery_tensors(chunk.voice, chunk.delivery, resolved);
-    if (engine.speech_style(style).second) return delivery;
+    const bool controlled = engine.speech_style(style).second;
+    // A further control is given only for the languages the bundle lists for it, and never in a style trained without
+    // controls: a request that sets it there is refused, a default of the voice is left out.
+    for (std::size_t i = 0; i < 2; ++i) {
+        const int place = engine.extra_place(i);
+        if (place < 0 || !delivery.present[place]) continue;
+        const bool outside = !engine.control_given(i, chunk.language), asked = chunk.delivery.extra[i].has_value();
+        if (outside && asked) {
+            std::string listed;
+            for (const std::string& item : engine.extra_languages(i)) listed += (listed.empty() ? "" : ", ") + item;
+            throw std::invalid_argument("This model takes " + std::string(kDeliveryExtraControls[i]) + " only for " + listed +
+                                        " speech; leave it unset for '" + chunk.language + "'");
+        }
+        if (outside || (!controlled && !asked)) {
+            delivery.values[place] = 0.0f;
+            delivery.present[place] = 0;
+            if (resolved) {
+                Json kept{Json::Object{}};
+                for (const auto& [key, value] : resolved->items()) {
+                    if (key != kDeliveryExtraControls[i]) kept.set(key, value);
+                }
+                *resolved = std::move(kept);
+            }
+        }
+    }
+    if (controlled) return delivery;
     std::string given;
     const bool paced = chunk.delivery.controls[1].has_value() && engine.style_pace_scales();
     for (std::size_t i = 0; i < 2; ++i) {
         if (chunk.delivery.controls[i] && !(i == 1 && paced)) given += (given.empty() ? "" : " and ") + std::string(kDeliveryControls[i]);
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (chunk.delivery.extra[i] && engine.extra_place(i) >= 0) given += (given.empty() ? "" : " and ") + std::string(kDeliveryExtraControls[i]);
     }
     if (!given.empty()) {
         throw std::invalid_argument("Style '" + unicode::encode(unicode::lower(unicode::strip(unicode::decode(style)))) +

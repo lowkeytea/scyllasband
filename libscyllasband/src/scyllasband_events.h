@@ -85,8 +85,15 @@ std::pair<std::vector<int64_t>, std::vector<int64_t>> balanced_context(const std
 // Delivery (see delivery.py): intensity (calm to intense) and pace (slower to faster, words and pauses), both in the voice's
 // own standard deviations, and pitch, a shift in semitones. nullopt takes the voice's default. Values are clamped into the
 // default ranges here (kDeliveryRanges) and into the bundle's own ranges by the engine.
+//
+// A model may declare further controls (delivery.py EXTRA_CONTROLS: side, which way a line leans, below 0 negative and above
+// 0 positive; pitch_height, how high the voice sits, in its own standard deviations). They have no default of 0: nullopt
+// stays unset unless the bundle gives the voice a default, and an unset one is not given to the graphs. They are not
+// clamped here: the engine clamps a request into the limit the bundle states and refuses one the bundle does not declare.
 struct Delivery {
     std::array<std::optional<double>, 3> controls{};  // intensity, pace, pitch
+    std::array<std::optional<double>, 2> extra{};     // side, pitch_height
+    bool unset() const;                                // nothing requested
 
     // NULL, "", "default" or "neutral": every control at the voice's default; else "control=value,..." pairs.
     static Delivery parse(const char* spec);
@@ -98,6 +105,7 @@ struct Delivery {
 };
 
 extern const char* const kDeliveryControls[3];
+extern const char* const kDeliveryExtraControls[2];
 extern const double kDeliveryRanges[3][2];  // [low, high] per control, the same as the Python runtime's DEFAULT_RANGES
 
 }  // namespace scyllasband

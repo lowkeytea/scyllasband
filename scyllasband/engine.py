@@ -608,7 +608,32 @@ class Engine:
         self.z_scale, self.z_limit = float(delivery.get("z_scale", 5.0)), float(delivery.get("z_limit", 2.5))
         self.min_spoken_phones = int(delivery.get("min_spoken_phones", 4))
         self.control_ranges = {str(k): tuple(v) for k, v in (delivery.get("ranges") or {}).items()}
+        # Optional (controls.delivery.layout.slots): further controls {name: {place, z_scale, z_limit[, graph_limit]
+        # [, languages]}}, each with its own place in the graphs' delivery input. A request is clamped into graph_limit
+        # (z_limit where none is given) and packed as value / z_scale. ``languages``: the control is given only for speech in
+        # these (a language matches "en" as "en" or "en_*"); elsewhere a request that sets it is refused and a default of
+        # the voice is left out (:func:`scyllasband.streaming.style_delivery`).
+        from .delivery import EXTRA_CONTROLS
+        layout = delivery.get("layout")
+        slots = layout.get("slots") if isinstance(layout, Mapping) else None
+        declared = {name: (slots or {}).get(name) for name in EXTRA_CONTROLS if isinstance((slots or {}).get(name), Mapping)}
+        self.extra_controls: dict[str, tuple[int, float, float]] = {
+            name: (int(slot.get("place", -1)), float(slot.get("z_scale", 0.0)), float(slot.get("graph_limit", slot.get("z_limit", 0.0))))
+            for name, slot in declared.items()}
+        places = [place for place, _, _ in self.extra_controls.values()]
+        if (len(set(places)) != len(places)
+                or any(not 2 <= place <= 4 or scale <= 0 or limit <= 0 or limit / scale > 0.5 + 1e-9 for place, scale, limit in self.extra_controls.values())):
+            raise ValueError("controls.delivery.layout: a further control needs a place of its own from 2 to 4 and a limit that packs within 0.5")
+        self.extra_languages: dict[str, tuple[str, ...]] = {
+            name: tuple(str(item).strip().lower().replace("-", "_") for item in slot["languages"])
+            for name, slot in declared.items() if slot.get("languages")}
+        for name, (_, _, limit) in self.extra_controls.items():      # a request is clamped as the other controls are
+            self.control_ranges.setdefault(name, (-limit, limit))
         self.voice_defaults = {str(k): dict(v) for k, v in (delivery.get("defaults") or {}).items()}
+        for voice_id, values in self.voice_defaults.items():
+            for name in EXTRA_CONTROLS:
+                if values.get(name) is not None and name not in self.extra_controls:
+                    raise ValueError(f"controls.delivery.defaults gives {voice_id} a {name} the bundle does not declare (controls.delivery.layout)")
         # Optional (controls.delivery.duration_pace_default). {mode: "absent"}: a pace of 0 reaches the duration graph as an
         # absent pace slot. With a "scale" {per_unit} beside that mode, the duration graph takes the pace slot as absent at
         # every pace, and the frames it predicts for speech are multiplied by exp(per_unit * pace). The pitch and flow
@@ -842,22 +867,40 @@ class Engine:
     def delivery_inputs(self, voice: str, request: Mapping[str, Any] | str | None) -> tuple[np.ndarray, np.ndarray, int, dict[str, Any]]:
         """(delivery values, present, the voice row, the resolved {intensity, pace, pitch}) for a planned request; whatever the
         request leaves out takes the voice's default. Where the bundle declares ``controls.delivery.intensity_scale``, the
-        intensity slot holds the resolved intensity times the voice's scale; the resolved values are the request's own."""
+        intensity slot holds the resolved intensity times the voice's scale; the resolved values are the request's own.
+        A further control the bundle declares (``controls.delivery.layout``) is resolved and given only when the request
+        or the voice's defaults set it; one the bundle does not declare is refused."""
         from .delivery import delivery_tensors, resolve_delivery, with_defaults
         index = self.voice_index(voice)
         if isinstance(request, Mapping) and request.get("kind") == "style":
             raise ValueError("This model takes intensity, pace and pitch; emotion styles belonged to the v2 models")
         resolved = with_defaults(resolve_delivery(request, self.control_ranges), self.voice_defaults.get(voice))
+        unknown = [name for name in resolved if name not in ("intensity", "pace", "pitch") and name not in self.extra_controls]
+        if unknown:
+            raise ValueError(f"This model does not take {' and '.join(unknown)}; leave {'it' if len(unknown) == 1 else 'them'} unset")
         scale = self.intensity_scales.get(voice, self.intensity_scale_default)
-        values, present = delivery_tensors(dict(resolved, intensity=resolved["intensity"] * scale), z_scale=self.z_scale, z_limit=self.z_limit)
+        values, present = delivery_tensors(dict(resolved, intensity=resolved["intensity"] * scale), z_scale=self.z_scale, z_limit=self.z_limit,
+                                           extra=self.extra_controls)
         return values, present, index, resolved
 
+    def control_given(self, name: str, language: str) -> bool:
+        """Whether a further control is given to the graphs for speech in ``language`` (its ``languages``, where listed)."""
+        listed = self.extra_languages.get(name)
+        return not listed or any(language == item or language.startswith(item + "_") for item in listed)
+
     def target_delivery(self, phones: Sequence[str], delivery: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
-        """The graph's delivery for a target: none at all when it has fewer than ``min_spoken_phones`` spoken phones (training
-        never set intensity or pace on such short views)."""
+        """The graph's delivery for a target. With fewer than ``min_spoken_phones`` spoken phones it keeps only its side,
+        where the bundle declares one: training never set a measured control (intensity, pace, pitch height) on such short
+        views, and the side belongs to the sentence however short the view."""
         values, present = np.asarray(delivery[0], np.float32), np.asarray(delivery[1], bool)
         spoken = sum(1 for p in phones if not str(p).startswith("<") and not is_non_acoustic_phone_modifier(p))
-        return (values, np.zeros_like(present)) if spoken < self.min_spoken_phones else (values, present)
+        if spoken >= self.min_spoken_phones:
+            return values, present
+        short = np.zeros_like(present)
+        side = self.extra_controls.get("side")
+        if side is not None:
+            short[0, side[0]] = present[0, side[0]]
+        return values, short
 
     def duration_delivery(self, phones: Sequence[str], delivery: Sequence[Any]) -> tuple[np.ndarray, np.ndarray]:
         """The duration graph's delivery for a target: :meth:`target_delivery`, with the pace slot absent where the bundle

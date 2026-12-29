@@ -47,6 +47,7 @@
 #include "scyllasband_singing_controls.h"
 
 #include <array>
+#include <limits>
 #include <atomic>
 #include <functional>
 #include <map>
@@ -329,8 +330,15 @@ public:
     const std::map<std::string, std::pair<double, double>>& pitch_edges() const { return pitch_edges_; }
     double melody_center() const { return melody_center_; }
     // The graph inputs and pitch shift for a request: what it leaves out takes the voice's default; `resolved` (optional)
-    // receives {intensity, pace, pitch} as used.
+    // receives {intensity, pace, pitch} as used. A further control the bundle declares (controls.delivery.layout) is given,
+    // and in `resolved`, only when the request or the voice's defaults set it; one the bundle does not declare is refused.
     DeliveryTensors delivery_tensors(const std::string& voice, const Delivery& delivery, Json* resolved = nullptr) const;
+    // A further control (index into kDeliveryExtraControls): its place in the graphs' delivery input (-1: the bundle does
+    // not declare it), the languages it is given for (empty: every language), and whether `language` is one of them (a
+    // language matches "en" as "en" or "en_*").
+    int extra_place(std::size_t index) const { return extra_controls_[index].declared ? extra_controls_[index].place : -1; }
+    const std::vector<std::string>& extra_languages(std::size_t index) const { return extra_controls_[index].languages; }
+    bool control_given(std::size_t index, const std::string& language) const;
     // `delivery` (Engine::delivery_tensors of `voice`) for a style trained without intensity and pace: every slot absent.
     // Where the bundle takes the pace of such a style as a scale of its durations (controls.delivery.duration_pace_default
     // {mode: "absent", scale: {per_unit, uncontrolled_styles: true}}) and `pace_given`, the pace is kept for that scale alone and slot 1
@@ -412,7 +420,8 @@ private:
     std::vector<float> decode_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
     // decode_pitched through the window's one bucket graph (engine.py _decode_pitched_windowed).
     std::vector<float> decode_pitched_windowed(const std::vector<float>& latents, int64_t frames, const DecodeRequest& request, const DecoderSpec& spec);
-    // The delivery graph inputs for a target: none set when it has fewer than min_spoken_phones spoken phones.
+    // The delivery graph inputs for a target: with fewer than min_spoken_phones spoken phones only its side, where the
+    // bundle declares one (training set no measured control on such short views; the side belongs to the sentence).
     void target_delivery(const std::vector<std::string>& phones, const DeliveryTensors& delivery, float values[5], uint8_t present[5]) const;
     // The duration graph's delivery for a target: target_delivery, with the pace slot absent where the bundle declares that
     // (controls.delivery.duration_pace_default): when the pace is 0 under mode "absent", at every pace (value 0) where that
@@ -464,6 +473,18 @@ private:
     std::map<std::string, double> intensity_scales_;
     double ranges_[3][2] = {{-2.0, 2.0}, {-2.0, 2.0}, {-2.0, 2.0}};
     std::map<std::string, std::array<double, 3>> voice_defaults_;
+    // controls.delivery.layout.slots {side, pitch_height}: {place, z_scale, z_limit[, graph_limit][, languages]}. A request is
+    // clamped into [low, high] (the bundle's range for the control, else -limit to limit, limit being graph_limit or
+    // z_limit) and packed at `place` as clip(value, -limit, limit) / scale.
+    struct ExtraControl {
+        bool declared = false;
+        int place = -1;
+        double scale = 1.0, limit = 0.0;
+        double low = -std::numeric_limits<double>::infinity(), high = std::numeric_limits<double>::infinity();
+        std::vector<std::string> languages;
+    };
+    std::array<ExtraControl, 2> extra_controls_{};
+    std::map<std::string, std::array<std::optional<double>, 2>> voice_extra_defaults_;
     double pitch_center_ = 10.0, pitch_scale_ = 6.0, melody_center_ = 16.65, melody_scale_ = 24.0, voiced_threshold_ = 0.5, knee_ = 2.0;
     std::map<std::string, std::pair<double, double>> pitch_edges_;
     std::string pitch_context_ = "pitch_context_encoder", pitch_sampler_ = "euler";

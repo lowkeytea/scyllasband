@@ -13,6 +13,21 @@ namespace scyllasband {
 
 const char* const kSilencePhone = "<sil>";
 const char* const kDeliveryControls[3] = {"intensity", "pace", "pitch"};
+const char* const kDeliveryExtraControls[2] = {"side", "pitch_height"};
+
+namespace {
+
+bool delivery_control(const std::string& key) {
+    return std::any_of(std::begin(kDeliveryControls), std::end(kDeliveryControls), [&](const char* name) { return key == name; }) ||
+           std::any_of(std::begin(kDeliveryExtraControls), std::end(kDeliveryExtraControls), [&](const char* name) { return key == name; });
+}
+
+}  // namespace
+
+bool Delivery::unset() const {
+    return std::none_of(controls.begin(), controls.end(), [](const auto& v) { return v.has_value(); }) &&
+           std::none_of(extra.begin(), extra.end(), [](const auto& v) { return v.has_value(); });
+}
 const double kDeliveryRanges[3][2] = {{-2.0, 2.0}, {-2.0, 2.0}, {-2.0, 2.0}};
 
 namespace {
@@ -366,18 +381,21 @@ Delivery Delivery::parse(const char* spec) {
     }
     for (const auto& field : fields) {
         const std::string& key = field.first;
-        auto control = std::find_if(std::begin(kDeliveryControls), std::end(kDeliveryControls), [&](const char* name) { return key == name; });
-        if (control == std::end(kDeliveryControls)) throw std::invalid_argument("Delivery accepts only intensity, pace, pitch; got " + key);
+        if (!delivery_control(key)) throw std::invalid_argument("Delivery accepts only intensity, pace, pitch; got " + key);
     }
-    for (std::size_t index = 0; index < 3; ++index) {
-        const std::string key = kDeliveryControls[index];
+    for (std::size_t index = 0; index < 5; ++index) {
+        const std::string key = index < 3 ? kDeliveryControls[index] : kDeliveryExtraControls[index - 3];
         for (const auto& [name, raw] : fields) {
             if (name != key) continue;
             if (raw.empty() || raw == "default" || raw == "auto") break;
             double number = 0.0;
             if (!python_float(raw, number)) throw std::invalid_argument("Delivery " + key + " must be a number");
             if (!std::isfinite(number)) throw std::invalid_argument("Delivery " + key + " must be finite");
-            out.controls[index] = std::min(std::max(number, kDeliveryRanges[index][0]), kDeliveryRanges[index][1]);
+            if (index < 3) {
+                out.controls[index] = std::min(std::max(number, kDeliveryRanges[index][0]), kDeliveryRanges[index][1]);
+            } else {
+                out.extra[index - 3] = number;
+            }
         }
     }
     return out;
@@ -397,9 +415,7 @@ Delivery Delivery::from_json(const Json& value) {
     }
     for (const auto& item : value.items()) {
         const std::string& key = item.first;
-        if (std::none_of(std::begin(kDeliveryControls), std::end(kDeliveryControls), [&](const char* name) { return key == name; })) {
-            extra.push_back(key);
-        }
+        if (!delivery_control(key)) extra.push_back(key);
     }
     if (!extra.empty()) {
         std::sort(extra.begin(), extra.end());
@@ -408,8 +424,8 @@ Delivery Delivery::from_json(const Json& value) {
         throw std::invalid_argument("Delivery accepts only intensity, pace, pitch; got " + list);
     }
     Delivery out;
-    for (std::size_t index = 0; index < 3; ++index) {
-        const std::string key = kDeliveryControls[index];
+    for (std::size_t index = 0; index < 5; ++index) {
+        const std::string key = index < 3 ? kDeliveryControls[index] : kDeliveryExtraControls[index - 3];
         const Json& raw = value.get(key);
         if (raw.is_null()) continue;
         double number = 0.0;
@@ -428,7 +444,11 @@ Delivery Delivery::from_json(const Json& value) {
             throw std::invalid_argument("Delivery " + key + " must be a number");   // booleans, lists and mappings
         }
         if (!std::isfinite(number)) throw std::invalid_argument("Delivery " + key + " must be finite");
-        out.controls[index] = std::min(std::max(number, kDeliveryRanges[index][0]), kDeliveryRanges[index][1]);
+        if (index < 3) {
+            out.controls[index] = std::min(std::max(number, kDeliveryRanges[index][0]), kDeliveryRanges[index][1]);
+        } else {
+            out.extra[index - 3] = number;
+        }
     }
     return out;
 }
@@ -436,6 +456,9 @@ Delivery Delivery::from_json(const Json& value) {
 Json Delivery::to_json() const {
     Json out{Json::Object{}};
     for (std::size_t i = 0; i < 3; ++i) out.set(kDeliveryControls[i], controls[i] ? Json(*controls[i]) : Json());
+    for (std::size_t i = 0; i < 2; ++i) {   // a further control only where it is set
+        if (extra[i]) out.set(kDeliveryExtraControls[i], Json(*extra[i]));
+    }
     return out;
 }
 
@@ -443,6 +466,9 @@ std::string Delivery::spec() const {
     std::string out;
     for (std::size_t i = 0; i < 3; ++i) {
         out += (i ? "," : "") + std::string(kDeliveryControls[i]) + "=" + (controls[i] ? format_float(*controls[i]) : "default");
+    }
+    for (std::size_t i = 0; i < 2; ++i) {
+        if (extra[i]) out += "," + std::string(kDeliveryExtraControls[i]) + "=" + format_float(*extra[i]);
     }
     return out;
 }

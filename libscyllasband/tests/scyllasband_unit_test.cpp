@@ -204,6 +204,9 @@ struct FakeCall {
     std::vector<float> noise;   // pitch calls: the noise input [2, bucket frames]
     int64_t frames = 0;         // pitch calls: the target's frames (the mask)
     float pitch_time = -1.0f;   // pitch calls: the time input
+    bool with_delivery = false; // the graph takes the delivery inputs: all five values and which are set
+    std::array<float, 5> slots{};
+    std::array<bool, 5> slots_set{};
     double noise_sum = 0.0;     // flow calls: the sum of the noise input
 };
 
@@ -227,6 +230,11 @@ public:
             if (plain) {
                 const uint8_t* set = static_cast<const uint8_t*>(inputs[6].data);
                 call.present = std::any_of(set, set + 5, [](uint8_t value) { return value != 0; });
+                call.with_delivery = true;
+                for (std::size_t slot = 0; slot < 5; ++slot) {
+                    call.slots[slot] = static_cast<const float*>(inputs[5].data)[slot];
+                    call.slots_set[slot] = set[slot] != 0;
+                }
                 call.pace_present = set[1] != 0;
                 call.intensity = static_cast<const float*>(inputs[5].data)[0];
                 call.pace = static_cast<const float*>(inputs[5].data)[1];
@@ -2365,6 +2373,107 @@ void v5_3_suite(const Json& fixture) {
     }
     expect(shaped && targets > 2, "each spoken target starts from its own shaped pitch row, and the flow from the noise as drawn (" +
                                       std::to_string(targets) + " targets)");
+
+    // Further delivery controls (controls.delivery.layout): what every graph is given for a request, a voice's defaults, a
+    // short target, a style trained without controls, a language outside a control's list and a bundle that declares none.
+    const Json& further = fixture.get("delivery_controls");
+    for (const std::string& name : strings(further.get("refused"))) {
+        bool refused = false;
+        try {
+            open(name);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a bundle with the delivery layout of " + name + " is refused");
+    }
+    std::size_t number = 0;
+    for (const Json& c : further.get("cases").elements()) {
+        const std::string name = "delivery controls case " + std::to_string(number++) + " on '" + c.get("bundle").str() + "' " + c.get("records").dump().substr(0, 120);
+        std::vector<FakeCall> log;
+        std::vector<Json> spoken;
+        std::string error;
+        Json planned;
+        try {
+            auto engine = open(c.get("bundle").str(), &log);
+            SynthesisOptions options;
+            options.steps = 1;
+            options.seed = 0;
+            options.style = c.get("options").get("style").str();
+            const Plan plan = plan_records(*engine, c.get("records"));
+            planned = plan.to_json();
+            log.clear();
+            synthesize_plan_stream(*engine, plan, options, [&](const StreamEvent& event) {
+                if (event.type == StreamEvent::kAudio) spoken.push_back(event.metadata);
+                return true;
+            });
+        } catch (const std::invalid_argument& failure) {
+            error = failure.what();
+        }
+        if (c.has("error") || !error.empty()) {
+            expect(error == c.get("error").str(), name + ": error '" + error + "', expected '" + c.get("error").str() + "'");
+            continue;
+        }
+        expect(same_json(planned, c.get("plan")), name + ": plan " + planned.dump().substr(0, 300));
+        const auto& want = c.get("targets").elements();
+        bool same = spoken.size() == want.size();
+        for (std::size_t i = 0; same && i < want.size(); ++i) {
+            same = spoken[i].get("chunk").get("text").str() == want[i].get("text").str() && strings(spoken[i].get("phones")) == strings(want[i].get("phones")) &&
+                   spoken[i].get("delivery").dump() == want[i].get("delivery").dump();
+            if (!same) expect(false, name + " target " + std::to_string(i) + ": delivery " + spoken[i].get("delivery").dump() + ", expected " + want[i].get("delivery").dump());
+        }
+        expect(same, name + ": " + std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size()));
+        std::vector<FakeCall> calls;
+        for (const FakeCall& call : log) {
+            if (call.with_delivery) calls.push_back(call);
+        }
+        const auto& given = c.get("calls").elements();
+        bool slots = calls.size() == given.size();
+        std::string detail = std::to_string(calls.size()) + " calls, expected " + std::to_string(given.size());
+        for (std::size_t i = 0; slots && i < given.size(); ++i) {
+            slots = calls[i].name == given[i].get("name").str();
+            for (std::size_t slot = 0; slots && slot < 5; ++slot) {
+                slots = calls[i].slots[slot] == static_cast<float>(given[i].get("values")[slot].num()) &&
+                        calls[i].slots_set[slot] == given[i].get("present")[slot].boolean();
+                if (!slots) {
+                    detail = "call " + std::to_string(i) + " (" + calls[i].name + ") place " + std::to_string(slot) + ": " + std::to_string(calls[i].slots[slot]) +
+                             (calls[i].slots_set[slot] ? " set" : " unset") + ", expected " + given[i].get("values")[slot].dump() +
+                             (given[i].get("present")[slot].boolean() ? " set" : " unset");
+                }
+            }
+        }
+        expect(slots, name + ": the delivery input of each graph (" + detail + ")");
+    }
+    for (const auto& [bundle, want] : further.get("info").items()) {
+        const Json info = open(bundle)->delivery_info();
+        Json languages = info.has("languages") ? info.get("languages") : Json(Json::Object{});
+        expect(info.get("ranges").dump() == want.get("ranges").dump() && info.get("defaults").get("scylla").dump() == want.get("defaults").dump() &&
+                   languages.dump() == want.get("languages").dump(),
+               "delivery info of '" + bundle + "': " + info.dump().substr(0, 400));
+    }
+    // The first target of a chain under a phone minimum: a short opening sentence does not end the search for a sentence end.
+    number = 0;
+    for (const Json& c : fixture.get("first_targets").elements()) {
+        const std::string name = "first target case " + std::to_string(number++) + " on '" + c.get("bundle").str() + "'";
+        auto engine = open(c.get("bundle").str());
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 0;
+        std::vector<Json> spoken;
+        synthesize_plan_stream(*engine, plan_records(*engine, c.get("records")), options, [&](const StreamEvent& event) {
+            if (event.type == StreamEvent::kAudio) spoken.push_back(event.metadata);
+            return true;
+        });
+        const auto& want = c.get("targets").elements();
+        bool same = spoken.size() == want.size();
+        std::string got;
+        for (const Json& target : spoken) got += (got.empty() ? "" : " | ") + target.get("chunk").get("text").str().substr(0, 40) + " (" + target.get("latent_frames").dump() + ")";
+        for (std::size_t i = 0; same && i < want.size(); ++i) {
+            same = spoken[i].get("chunk").get("text").str() == want[i].get("text").str() && strings(spoken[i].get("phones")) == strings(want[i].get("phones")) &&
+                   ints(spoken[i].get("durations")) == ints(want[i].get("durations")) &&
+                   spoken[i].get("latent_frames").integer(-1) == want[i].get("latent_frames").integer(-2);
+        }
+        expect(same, name + ": " + std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size()) + ": " + got);
+    }
 }
 
 }  // namespace

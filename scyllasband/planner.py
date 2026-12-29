@@ -15,7 +15,7 @@ import math
 import re
 from typing import Any, Iterable, Mapping, Sequence
 
-from .delivery import CONTROLS, delivery_spec, resolve_delivery
+from .delivery import CONTROLS, EXTRA_CONTROLS, delivery_spec, resolve_delivery
 from .text_normalizer import nonverbal_spellings as respell_nonverbal, normalize_spoken_text
 
 # A sentence ends after a terminal punctuation run (and any closing quotes/brackets) followed by whitespace.
@@ -128,7 +128,7 @@ def normalize_request(record: Mapping[str, Any]) -> dict[str, Any] | None:
     if record.get("emotion") is not None:
         raise ValueError("This model has no emotion choice: the emotion comes from the text. Use intensity, pace and pitch")
     value = record.get("delivery")
-    fields = {k: record.get(k) for k in CONTROLS if record.get(k) is not None}
+    fields = {k: record.get(k) for k in (*CONTROLS, *EXTRA_CONTROLS) if record.get(k) is not None}
     if fields:
         if value is not None:
             raise ValueError("Give intensity / pace / pitch either as fields or as a delivery, not both")

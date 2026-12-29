@@ -222,11 +222,28 @@ def style_delivery(engine: Engine, style: str | None, chunk: PlanChunk) -> tuple
     """``Engine.delivery_inputs`` for a chunk spoken in ``style``. A style trained without intensity and pace (rap) gets
     neither, and a request that sets one is refused; its pitch shift stays. Where the bundle takes the pace of such a
     style as a scale of its durations (``controls.delivery.duration_pace_default`` whose scale has ``uncontrolled_styles``), a
-    requested pace is accepted and stays in the resolved delivery; the graphs' slots are the same as without it."""
+    requested pace is accepted and stays in the resolved delivery; the graphs' slots are the same as without it.
+
+    A further control the bundle lists languages for (``controls.delivery.layout``) is given only for speech in those: in
+    another language a request that sets it is refused, and a default of the voice is left out of the graphs' input and
+    of the resolved delivery. A style trained without controls refuses a request for it and leaves a default out."""
     values, present, row, resolved = engine.delivery_inputs(chunk.voice, chunk.delivery)
-    if engine.speech_style(style)[1]:
+    request = chunk.delivery or {}
+    controlled = engine.speech_style(style)[1]
+    for name, (place, _, _) in engine.extra_controls.items():
+        if name not in resolved:
+            continue
+        outside = not engine.control_given(name, chunk.language)
+        if outside and request.get(name) is not None:
+            raise ValueError(f"This model takes {name} only for {', '.join(engine.extra_languages[name])} speech; leave it unset for "
+                             f"{chunk.language!r}")
+        if outside or (not controlled and request.get(name) is None):
+            values, present = values.copy(), present.copy()
+            values[0, place], present[0, place] = 0.0, False
+            del resolved[name]
+    if controlled:
         return values, present, row, resolved
-    given = [name for name in ("intensity", "pace") if (chunk.delivery or {}).get(name) is not None]
+    given = [name for name in ("intensity", "pace", *engine.extra_controls) if request.get(name) is not None]
     paced = "pace" in given and engine.duration_pace_uncontrolled
     if paced:
         given.remove("pace")
@@ -409,6 +426,11 @@ def _next_target(engine: Engine, stream: _ChainStream, start: int, first: bool,
                                                         style=style))
         return measured[end]
 
+    least = engine.min_target_phones
+
+    def keeps(end: int) -> bool:        # an end the phone minimum leaves standing
+        return least <= 0 or stream.at_end(end) or (stream.spoken_phones(start, end) >= least and not stream.short_rest(end, least))
+
     window = FIRST_WINDOW_PHONES if first else WINDOW_PHONES
     while True:
         stream.extend(start + window + 2)
@@ -423,15 +445,15 @@ def _next_target(engine: Engine, stream: _ChainStream, start: int, first: bool,
         _, durations = measure(stops[-1][0])
         reach = np.cumsum(durations)
         frames = {i: int(reach[i - start]) for i, _ in stops}
-        # The first target widens its window until a sentence end past the minimum is in view.
+        # The first target widens its window until a sentence end past the minimum, one the phone minimum leaves standing,
+        # is in view: without the last condition a short opening sentence ended the search, was then removed for being
+        # too few phones, and the target was cut at a comma further on with the rest of its sentence still unread.
         if not first or window >= WINDOW_PHONES or stream.at_end(stops[-1][0]) or any(
-                kind in SENTENCE_STOPS and frames[i] >= shortest for i, kind in stops):
+                kind in SENTENCE_STOPS and frames[i] >= shortest and keeps(i) for i, kind in stops):
             break
         window *= 2
-    least = engine.min_target_phones
     if least > 0:                       # no end that makes this target, or leaves the chain's last one, a few phones long
-        enough = [i for i, _ in stops
-                  if stream.at_end(i) or (stream.spoken_phones(start, i) >= least and not stream.short_rest(i, least))]
+        enough = [i for i, _ in stops if keeps(i)]
         stops = [(i, stream.cuts[i]) for i in enough or [stops[-1][0]]]
     candidates = []
     for i, kind in stops:               # a paragraph or record ends the target once it is long enough

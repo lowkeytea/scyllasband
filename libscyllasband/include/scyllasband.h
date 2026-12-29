@@ -73,7 +73,12 @@ typedef struct {
     /* NULL, "" or "default": the voice's own delivery. Otherwise control=value pairs, e.g. "intensity=1,pace=-0.5,pitch=0":
        intensity (calm, negative, to intense, positive) and pace (slower to faster, words and pauses together) in the voice's
        own standard deviations, pitch as a shift in semitones; each clamped into the bundle's ranges (-2 to 2 for all three
-       in the released model, see scyllasband_voices_json "delivery"); omitted controls take the voice's default. */
+       in the released model, see scyllasband_voices_json "delivery"); omitted controls take the voice's default.
+       A model may declare further controls, listed with their ranges in scyllasband_voices_json "delivery": side (which way
+       the line leans, below 0 negative, above 0 positive) and pitch_height (how high the voice sits, in its own standard
+       deviations). These have no default of 0: one left out is not given to the model at all, unless the model gives the
+       voice a default. A request for one the model does not declare is refused; so is one in a speech style trained
+       without controls, or in a language outside those the model lists for it ("languages" in that JSON). */
     const char* delivery;
     float speed;              /* a plain time stretch on top of pace; 1.0 = none; must be positive */
     int32_t steps;            /* flow steps; 0 = bundle default (8) */

@@ -121,7 +121,9 @@ def context_cases(rng: random.Random) -> list[dict]:
 def delivery_cases() -> list[dict]:
     specs = [None, "default", " Neutral ", "intensity=1", "intensity=1,pace=-0.5,pitch=2", "pace=-3", "pitch=2.5", " intensity = 1 ",
              "intensity=1 , pace=0.25", "energy=3", "whisper=on", "intensity=abc", "intensity=1,intensity=2", "tempo=1", "intensity", "",
-             "intensity=1e0", "pace=.5", "pace=2.", "intensity=nan", "intensity=inf", "pace=Default", "pitch=auto", "Intensity=-1.5"]
+             "intensity=1e0", "pace=.5", "pace=2.", "intensity=nan", "intensity=inf", "pace=Default", "pitch=auto", "Intensity=-1.5",
+             "side=1", "side=-2,pitch_height=0.5", "pitch_height=-7.25", " Side = 1 , intensity=0.5", "side=default,pitch_height=auto",
+             "side=abc", "pitch_height=nan", "side=1,side=0", "side=", "pitch_height=1e1,pace=3"]
     cases = []
     for spec in specs:
         try:
@@ -1125,8 +1127,119 @@ def v5_3_cases(rng: random.Random) -> dict:
             bundles[name] = _bundle_files(fakes._bundle(Path(tmp), pitch=dict(pitch, start_noise=broken), **quiet, **fakes.PASSAGE))
         start_refused.append(name)
     start_noise = dict(rows=start_rows, records=text("hello bob wow. oh wow hello bob. bob wow hello."), refused=start_refused, **key)
+
+    # Further delivery controls (controls.delivery.layout, tests/test_delivery_controls.py): what each graph is given for a
+    # request, the voice's defaults, a short target, a style trained without controls, a language outside a control's list,
+    # a bundle that declares none, and layouts the runtime refuses. Nothing is drawn here.
+    base = json.loads((engine_of("marked", **variants["marked"])[1] / "manifest.json").read_text())["controls"]["delivery"]
+    slots = dict(side=dict(place=2, z_scale=5.0, z_limit=1.0, graph_limit=2.0, languages=["en"]), pitch_height=dict(place=3, z_scale=10.0, z_limit=5.0))
+
+    def laid(slots, **defaults):
+        return dict(base, layout=dict(slots=slots), defaults=dict(scylla=dict(base["defaults"]["scylla"], **defaults)))
+
+    layouts = dict(layout=laid(slots), layout_defaults=laid(slots, pitch_height=0.5, side=-1),
+                   layout_elsewhere=laid(dict(slots, side=dict(slots["side"], languages=["vi", "en-gb"])), side=1.0),
+                   layout_side=laid(dict(side=dict(place=4, z_scale=4.0, z_limit=2.0))),
+                   layout_ranged=dict(laid(slots), ranges=dict(base["ranges"], side=[-1.0, 1.0])))
+
+    def options_of(variant):
+        return dict(quiet, **fakes.PASSAGE, delivery=layouts[variant]) if variant in layouts else variants[variant]
+    requests = [
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(side=side))], {}) for side in (-2, -1, 0, 1, 2, 3.5, -9)
+    ] + [
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch_height=height))], {}) for height in (-2, 0, 2, 7.5, -0.25)
+    ] + [
+        ("layout", text("hello bob wow."), {}),
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery="side=1,pitch_height=-0.5,intensity=1.5,pace=-1,pitch=2")], {}),
+        ("layout", [dict(text="hello bob wow.", voice=S, side=-1, pitch_height=1.5, pace=0.5)], {}),
+        ("layout", [dict(text="hello bob wow.", voice=S, side=1, delivery="pitch_height=1")], {}),
+        ("layout", [dict(text="ab.", voice=S, delivery=dict(side=1, pitch_height=2, intensity=1))], {}),
+        ("layout", [dict(text="ab. hello bob wow. oh.", voice=S, delivery=dict(side=-1, pitch_height=2))], {}),
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1)), dict(text="bob wow hello.", voice=S, delivery=dict(side=-1)),
+                    dict(text="wow hello bob.", voice=S), dict(text="hello wow bob.", voice=S, delivery=dict(side=0))], {}),
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1))], dict(style="rap")),
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch_height=1, pitch=1))], dict(style="rap")),
+        ("layout", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch=1))], dict(style="rap")),
+        ("layout_defaults", text("hello bob wow."), {}),
+        ("layout_defaults", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch_height=-1))], {}),
+        ("layout_defaults", [dict(text="hello bob wow.", voice=S, delivery=dict(side=2, intensity=-1))], {}),
+        ("layout_defaults", text("ab."), {}),
+        ("layout_defaults", text("hello bob wow."), dict(style="rap")),
+        ("layout_defaults", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1))], dict(style="rap")),
+        ("layout_elsewhere", text("hello bob wow."), {}),
+        ("layout_elsewhere", [dict(text="hello bob wow.", voice=S, delivery=dict(side=-1))], {}),
+        ("layout_elsewhere", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch_height=1))], {}),
+        ("layout_elsewhere", [dict(text="hello bob wow.", voice=S, delivery=dict(side=-1))], dict(style="rap")),
+        ("layout_side", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1.5))], {}),
+        ("layout_side", [dict(text="hello bob wow.", voice=S, delivery=dict(pitch_height=1))], {}),
+        ("layout_side", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1, pitch_height=1))], {}),
+        ("layout_ranged", [dict(text="hello bob wow.", voice=S, delivery=dict(side=2))], {}),
+        ("marked", [dict(text="hello bob wow.", voice=S, delivery=dict(side=1))], {}),
+        ("marked", [dict(text="hello bob wow.", voice=S, delivery="pitch_height=1,side=0")], {}),
+        ("marked", [dict(text="hello bob wow.", voice=S, delivery=dict(side="up"))], {}),
+        ("marked", [dict(text="hello bob wow.", voice=S, delivery=dict(height=1))], {}),
+    ]
+    control_cases = []
+    for variant, records, options in requests:
+        engine, bundle = engine_of(variant, **options_of(variant))
+        runtime = ScyllasBandRuntime(engine, bundle_dir=bundle, backend="onnx")
+        case = dict(bundle=variant, records=records, options=options)
+        try:
+            case.update(plan=runtime.plan_records(records).to_dict())
+            engine._fake.calls.clear()
+            targets = []
+            for event in runtime.synthesize_stream(records, steps=1, seed=0, **options):
+                if event.type == "audio_chunk":
+                    targets.append(dict(text=event.chunk.text, phones=event.metadata["phones"], delivery=event.metadata["delivery"]))
+            case.update(targets=targets, calls=[dict(name=call["name"], values=[float(v) for v in call["delivery_values"][0]],
+                                                     present=[bool(v) for v in call["delivery_present"][0]])
+                                                for call in engine._fake.calls if "delivery_present" in call])
+        except ValueError as exc:
+            case.update(error=str(exc))
+        control_cases.append(case)
+    layout_refused = []
+    for name, broken in (("layout_low_place", dict(slots, side=dict(slots["side"], place=1))),
+                         ("layout_shared_place", dict(slots, pitch_height=dict(slots["pitch_height"], place=2))),
+                         ("layout_wide", dict(slots, side=dict(slots["side"], graph_limit=3.0))),
+                         ("layout_no_scale", dict(slots, pitch_height=dict(place=3, z_limit=5.0))),
+                         ("layout_stray_default", None)):
+        with tempfile.TemporaryDirectory() as tmp:
+            given = laid(broken) if broken is not None else laid(dict(side=slots["side"]), pitch_height=1.0)
+            bundles[name] = _bundle_files(fakes._bundle(Path(tmp), delivery=given, **quiet, **fakes.PASSAGE))
+        layout_refused.append(name)
+    info = {}
+    for name in ("layout", "layout_defaults", "layout_side", "layout_ranged", "layout_elsewhere", "marked"):
+        engine, bundle = engine_of(name, **options_of(name))
+        runtime = ScyllasBandRuntime(engine, bundle_dir=bundle, backend="onnx")
+        info[name] = dict(ranges={key: [float(v) for v in value] for key, value in runtime.delivery_ranges().items()},
+                          defaults=runtime.voice_delivery_defaults(S), languages={key: list(value) for key, value in engine.extra_languages.items()})
+    delivery_controls = dict(cases=control_cases, refused=layout_refused, info=info)
+
+    # The first target of a chain under a phone minimum (controls.chunking.min_target_phones): a short opening sentence does
+    # not end the search for a sentence end, so the target runs to the end of the next sentence, not to a comma inside it.
+    wide_buckets = json.loads((engine_of("marked", **variants["marked"])[1] / "manifest.json").read_text())["controls"]["target_buckets"]
+    wide_buckets["buckets"][1]["latent_frames"] = 96
+    first_targets = []
+    for least in (0, 3, 6, 12):
+        variant = f"first_{least}"
+        options = dict(quiet, chunking=dict(min_target_frames=3, max_target_frames=90, min_target_phones=least),
+                       span_conditioning=dict(context_max_phones=128, context_phones_each_side=8), target_buckets=wide_buckets)
+        for passage in ("ab. ab ab ab ab ab ab, ab ab ab ab ab ab ab ab ab ab ab ab. ab ab ab ab ab.",
+                        "ab. ab ab ab ab, " + "ab " * 22 + "ab.",
+                        "a. bob wow hello, " + "hello bob wow " * 4 + "bob. hello bob wow.",
+                        "oh. hello bob wow hello, bob wow hello bob wow hello bob wow hello bob wow hello bob wow hello bob wow. hello bob.",
+                        "hello bob wow hello bob, wow hello bob wow. ab. ab ab ab, ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab.",
+                        "ab, ab. ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab ab, ab ab ab ab ab ab ab ab ab. ab."):
+            engine, bundle = engine_of(variant, **options)
+            runtime = ScyllasBandRuntime(engine, bundle_dir=bundle, backend="onnx")
+            records = text(passage)
+            targets = [dict(text=event.chunk.text, phones=event.metadata["phones"], durations=event.metadata["durations"],
+                            latent_frames=event.metadata["latent_frames"])
+                       for event in runtime.synthesize_stream(records, steps=1, seed=0) if event.type == "audio_chunk"]
+            first_targets.append(dict(bundle=variant, records=records, targets=targets))
     return dict(events=dict(token_to_id=ids, cases=events), durations=dict(cases=durations), bundles=bundles, refused=refused, phonemize=phonemize,
-                streams=streams, bits={mark: bits[mark], long: bits[long]}, start_noise=start_noise)
+                streams=streams, bits={mark: bits[mark], long: bits[long]}, start_noise=start_noise, delivery_controls=delivery_controls,
+                first_targets=first_targets)
 
 
 def rng_array(rng: random.Random, count: int, low: float, high: float) -> np.ndarray:
