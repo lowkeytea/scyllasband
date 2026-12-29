@@ -19,6 +19,11 @@ a request that sets it:
 
 These have no default of their own: one that neither the request nor the model's defaults for the voice set is not
 given to the model at all, which is not the same as 0.
+
+A model may give one of them only for some languages (``languages`` in its layout entry), and gives none to a speech
+style it takes no controls for. There a request that sets it is refused, while a default the model has for the voice is
+left out without an error: a voice keeps one set of defaults across the languages and styles it speaks, and each is
+applied only where the model takes it.
 """
 from __future__ import annotations
 
