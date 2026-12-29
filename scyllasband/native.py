@@ -614,7 +614,9 @@ class NativeRuntime:
         speech style of the bundle (:meth:`speech_styles`); the library refuses one the bundle cannot speak. ``creak_rule``:
         and ``edge_silence``: the bundle's creak rule and edge-silence rule on or off for this request (None: the bundle's
         default); a bundle without the rule ignores it. ``timing_style``: one of the bundle's timing styles
-        (:meth:`timing_styles`; None or "default": the bundle's default); the library refuses one the bundle does not list."""
+        (:meth:`timing_styles`; None or "default": the bundle's default); the library refuses one the bundle does not list.
+        The style is a setting of the runtime, set here as the request starts: requests that run at the same time in
+        different styles need a runtime each."""
         spoken_in = self._style(style)
         timed_as = self._timing_style(timing_style)
         if (creak_rule is not None or edge_silence is not None) and not self.library.has_creak_switch:
