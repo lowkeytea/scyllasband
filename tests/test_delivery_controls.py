@@ -112,8 +112,12 @@ class GraphsTest(unittest.TestCase):
 
     def test_a_short_target_keeps_only_its_side(self):
         runtime, engine = _runtime(_laid())
-        _, rows = _speak(runtime, engine, [dict(text="ab.", voice="scylla", delivery=dict(side=1, pitch_height=2, intensity=1))])
+        records = [dict(text="ab.", voice="scylla", delivery=dict(side=1, pitch_height=2, intensity=1))]
+        _, rows = _speak(runtime, engine, records)
         self.assertEqual(rows, {((0.2, 0.0, 0.2, 0.2, 0.0), (False, False, True, False, False))})
+        given = lambda items: [e.metadata["delivery_set"] for e in runtime.synthesize_stream(items, steps=1, seed=0) if e.type == "audio_chunk"]  # noqa: E731
+        self.assertEqual(given(records), [True])        # the side alone still counts as a delivery given to the graphs
+        self.assertEqual(given([dict(text="ab.", voice="scylla", delivery=dict(pitch_height=2, intensity=1))]), [False])
 
     def test_the_defaults_of_a_voice(self):
         runtime, engine = _runtime(_laid(pitch_height=0.5, side=-1))

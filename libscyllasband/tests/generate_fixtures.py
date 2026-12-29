@@ -1190,7 +1190,8 @@ def v5_3_cases(rng: random.Random) -> dict:
             targets = []
             for event in runtime.synthesize_stream(records, steps=1, seed=0, **options):
                 if event.type == "audio_chunk":
-                    targets.append(dict(text=event.chunk.text, phones=event.metadata["phones"], delivery=event.metadata["delivery"]))
+                    targets.append(dict(text=event.chunk.text, phones=event.metadata["phones"], delivery=event.metadata["delivery"],
+                                        delivery_set=event.metadata["delivery_set"]))
             case.update(targets=targets, calls=[dict(name=call["name"], values=[float(v) for v in call["delivery_values"][0]],
                                                      present=[bool(v) for v in call["delivery_present"][0]])
                                                 for call in engine._fake.calls if "delivery_present" in call])

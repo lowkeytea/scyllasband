@@ -1646,7 +1646,8 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
     metadata.set("pitch_steps", Json(pitch_steps));
     metadata.set("pitch_sampler", Json(pitch_sampler_));
     metadata.set("pitch_shift", Json(delivery.pitch));
-    metadata.set("delivery_set", Json(delivery_present[0] != 0));
+    // any control given to the graphs: a target under the phone minimum keeps its side alone
+    metadata.set("delivery_set", Json(std::any_of(std::begin(delivery_present), std::end(delivery_present), [](uint8_t set) { return set != 0; })));
     metadata.set("fused_flow", Json(fused));
     metadata.set("flow_graph", Json(fused ? flow : estimator));
     metadata.set("prefix_frames", Json(static_cast<int64_t>(kept)));

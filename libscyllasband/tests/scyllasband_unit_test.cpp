@@ -2418,8 +2418,11 @@ void v5_3_suite(const Json& fixture) {
         bool same = spoken.size() == want.size();
         for (std::size_t i = 0; same && i < want.size(); ++i) {
             same = spoken[i].get("chunk").get("text").str() == want[i].get("text").str() && strings(spoken[i].get("phones")) == strings(want[i].get("phones")) &&
-                   spoken[i].get("delivery").dump() == want[i].get("delivery").dump();
-            if (!same) expect(false, name + " target " + std::to_string(i) + ": delivery " + spoken[i].get("delivery").dump() + ", expected " + want[i].get("delivery").dump());
+                   spoken[i].get("delivery").dump() == want[i].get("delivery").dump() &&
+                   spoken[i].get("delivery_set").boolean() == want[i].get("delivery_set").boolean();
+            if (!same) expect(false, name + " target " + std::to_string(i) + ": delivery " + spoken[i].get("delivery").dump() +
+                                         (spoken[i].get("delivery_set").boolean() ? " (set)" : " (not set)") + ", expected " + want[i].get("delivery").dump() +
+                                         (want[i].get("delivery_set").boolean() ? " (set)" : " (not set)"));
         }
         expect(same, name + ": " + std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size()));
         std::vector<FakeCall> calls;
