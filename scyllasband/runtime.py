@@ -37,6 +37,7 @@ class SynthesisRequest:
     style: str = "spoken"             # a speech style of the bundle (v5: spoken, or rap: no intensity, pace only as a length scale the bundle declares)
     creak_rule: bool | None = None    # the bundle's creak rule (controls.creak_rule) on or off; None = the bundle's default
     edge_silence: bool | None = None  # the bundle's edge-silence rule (controls.edge_silence) on or off; None = its default
+    timing_style: str | None = None   # a timing style of the bundle (controls.timing_styles); None or "default" = its default
 
 
 @dataclass(frozen=True)
@@ -141,6 +142,16 @@ class ScyllasBandRuntime:
         """The styles a request may speak in (``style``): spoken, and any other speech style the bundle lists."""
         return list(self.engine.speech_styles)
 
+    def timing_styles(self) -> list[str]:
+        """The timing styles a request may name (``timing_style``), as the bundle lists them (``controls.timing_styles``);
+        empty for a bundle that times speech one way. A style is a duration graph: it changes when the words fall, and
+        nothing else about a request."""
+        return list(self.engine.timing_styles)
+
+    def default_timing_style(self) -> str | None:
+        """The timing style of a request that names none (also asked for as "default"); None where the bundle lists none."""
+        return self.engine.timing_default
+
     # --- planning -----------------------------------------------------------------------------------------------------
     def plan_records(self, records: Sequence[Mapping[str, Any]], *, normalize: bool = True, source_kind: str = "text") -> SynthesisPlan:
         return plan_records(records, resolve_language=self.resolve_language_for_voice, normalize=normalize, source_kind=source_kind,
@@ -154,12 +165,15 @@ class ScyllasBandRuntime:
     # --- synthesis ----------------------------------------------------------------------------------------------------
     def stream_options(self, *, steps: int | None = None, sampler: str | None = None, speed: float = 1.0, seed: int | None = None,
                        temperature: float = 1.0, pause_ms: float = 0.0, style: str | None = None,
-                       creak_rule: bool | None = None, edge_silence: bool | None = None) -> StreamOptions:
+                       creak_rule: bool | None = None, edge_silence: bool | None = None,
+                       timing_style: str | None = None) -> StreamOptions:
         """``creak_rule``: whether a bundle's creak rule (``controls.creak_rule``, which shortens the unvoiced stretches the
         pitch predictor puts inside vowels) is applied to spoken targets; None keeps the bundle's default, and a bundle
         without the rule ignores it. ``edge_silence``: the same switch for a bundle's edge-silence rule
         (``controls.edge_silence``), which, for the styles it names, fades the audio before the request's first sounding
-        phone and after its last one to silence; a stream applies it to its first and its last target."""
+        phone and after its last one to silence; a stream applies it to its first and its last target. ``timing_style``:
+        one of the bundle's timing styles (:meth:`timing_styles`); None or "default" is the bundle's default, and any
+        other name is refused by a bundle that does not list it."""
         sampler = (sampler or self.default_sampler).lower()
         if sampler not in SUPPORTED_SAMPLERS:
             raise ValueError(f"Unsupported sampler {sampler!r}; choose one of {', '.join(SUPPORTED_SAMPLERS)}")
@@ -167,10 +181,11 @@ class ScyllasBandRuntime:
             raise ValueError("speed must be positive")
         style = "spoken" if style is None else str(style).strip().lower()
         self.engine.speech_style(style)   # an unknown or sung style is refused before anything is spoken
+        timing = self.engine.timing_style(timing_style)[0]   # and so is a timing style the bundle does not have
         return StreamOptions(steps=int(steps or self.default_steps), sampler=sampler, speed=float(speed), seed=seed,
                              temperature=float(temperature), pause_ms=float(pause_ms), style=style,
                              creak_rule=None if creak_rule is None else bool(creak_rule),
-                             edge_silence=None if edge_silence is None else bool(edge_silence))
+                             edge_silence=None if edge_silence is None else bool(edge_silence), timing_style=timing)
 
     def _styled(self, plan: SynthesisPlan, options: StreamOptions) -> SynthesisPlan:
         """``plan`` once every chain's delivery is checked against the style (rap takes no intensity, and a pace only as a length scale the bundle declares)."""
@@ -185,7 +200,7 @@ class ScyllasBandRuntime:
             raise ValueError("Nothing to speak: the text has no words")
         options = self.stream_options(steps=request.steps, sampler=request.sampler, speed=request.speed, seed=request.seed,
                                       temperature=request.temperature, style=request.style, creak_rule=request.creak_rule,
-                                      edge_silence=request.edge_silence)
+                                      edge_silence=request.edge_silence, timing_style=request.timing_style)
         audio, sample_rate, metadata = render_plan(self.engine, self._styled(plan, options), options, progress=progress)
         metadata.update(backend=self.backend, bundle_dir=str(self.bundle_dir), voice_id=request.voice_id,
                         language=plan.chunks[0].language,
@@ -193,6 +208,8 @@ class ScyllasBandRuntime:
                         sampler=options.sampler, speed=options.speed, seed=request.seed, engine="python", noise=PYTHON_NOISE)
         if self.engine.v5:
             metadata.update(style=options.style)
+        if options.timing_style is not None:
+            metadata.update(timing_style=options.timing_style)
         return SynthesisResult(audio=audio, sample_rate=sample_rate, metadata=metadata)
 
     def synthesize_stream(self, records: Sequence[Mapping[str, Any]], *, normalize: bool = True, progress: TextIO | None = None,
@@ -209,6 +226,8 @@ class ScyllasBandRuntime:
         metadata = dict(metadata, backend=self.backend, engine="python", noise=PYTHON_NOISE)
         if self.engine.v5:
             metadata.update(style=options.style)
+        if options.timing_style is not None:
+            metadata.update(timing_style=options.timing_style)
         return SynthesisResult(audio=audio, sample_rate=sample_rate, metadata=metadata)
 
     # --- singing ------------------------------------------------------------------------------------------------------
@@ -250,6 +269,8 @@ class ScyllasBandRuntime:
                     buckets=[b[0] for b in self.engine.buckets], sessions=sorted(self.engine._sessions),
                     graph_contract=self.engine.graph_contract, singing=self.supports_singing, speech_styles=self.speech_styles(),
                     decoders=sorted(name for name, graphs in self.engine.decoder_graphs.items() if graphs),
+                    **({} if not self.engine.timing_styles else dict(timing_styles=dict(default=self.engine.timing_default,
+                                                                                        styles=self.timing_styles()))),
                     **({} if self.engine.creak_rule is None else dict(creak_rule=self.engine.creak_default)),
                     **({} if self.engine.edge_silence is None else dict(edge_silence=self.engine.edge_default)))
 

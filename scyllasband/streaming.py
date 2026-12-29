@@ -64,6 +64,7 @@ class StreamOptions:
     style: str = "spoken"          # a speech style of the bundle (Engine.speech_styles; v5: spoken, rap)
     creak_rule: bool | None = None   # the bundle's creak rule (controls.creak_rule) on or off; None: the bundle's default
     edge_silence: bool | None = None   # the bundle's edge-silence rule (controls.edge_silence) on or off; None: its default
+    timing_style: str | None = None    # a timing style of the bundle (controls.timing_styles); None or "default": its default
 
 
 SENTENCE_END = frozenset({"<end_stmt>", "<end_question>", "<end_exclaim>", "<ellipsis>"})
@@ -153,6 +154,9 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
     contour_tail: np.ndarray | None = None   # v5: the pitch contour rendered so far in this passage, for the predictor's prefix
     pitch_tail: np.ndarray | None = None     # the pitch of the frames in ``tail``, for a decoder that takes pitch
     mode = engine.speech_style(options.style)[0]   # the style's row, for the duration, pitch and flow graphs
+    # The timing style whose duration graph times every target (None on a bundle that declares none); a style the bundle
+    # does not have is refused here, before anything is spoken.
+    timing = engine.timing_style(options.timing_style)[0]
     blend = JoinBlend.for_engine(engine)
     # The edge-silence rule: the request's opening silence is faded on its first target, its closing silence on its last.
     edges = (engine.edge_silence is not None and str(options.style or "spoken") in engine.edge_styles
@@ -166,7 +170,7 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
             pitch_tail = None
         start = 0
         while True:
-            end, sentence, durations = _next_target(engine, stream, start, spoken == 0, delivery, options.speed, row, mode)
+            end, sentence, durations = _next_target(engine, stream, start, spoken == 0, delivery, options.speed, row, mode, timing)
             chunk = stream.target_chunk(start, end)
             seed = None if options.seed is None else int(options.seed) + chunk.index
             yield StreamingEvent(type="chunk_started", chunk=chunk)
@@ -208,6 +212,7 @@ def synthesize_plan_stream(engine: Engine, plan: SynthesisPlan, options: StreamO
                 first_audio_ms = (time.perf_counter() - started) * 1000
             yield StreamingEvent(type="audio_chunk", chunk=chunk, audio=audio, sample_rate=sample_rate,
                                  metadata=dict(result.metadata, seed=seed, first_audio_ms=round(first_audio_ms, 1), delivery=resolved,
+                                               **({} if timing is None else dict(timing_style=timing)),
                                                **({} if edged is None else dict(edge_silence=edged)),
                                                **({} if joined_at is None else dict(join=joined_at))))
             if stream.at_end(end):
@@ -411,8 +416,10 @@ class _ChainStream:
 
 
 def _next_target(engine: Engine, stream: _ChainStream, start: int, first: bool,
-                 delivery: tuple, speed: float, voice_row: int | None = None, style: int | None = None) -> tuple[int, Sentence, list[int]]:
-    """The end of the next target, its sentence and durations. ``style``: the style row the durations are predicted for."""
+                 delivery: tuple, speed: float, voice_row: int | None = None, style: int | None = None,
+                 timing_style: str | None = None) -> tuple[int, Sentence, list[int]]:
+    """The end of the next target, its sentence and durations. ``style``: the style row the durations are predicted for.
+    ``timing_style``: the timing style whose duration graph predicts them (the bundle's default when not given)."""
     shortest, longest = engine.min_target_frames, engine.max_target_frames
     voice = engine.voice_index(stream.chunks[0].voice) if voice_row is None else int(voice_row)
     language = engine.language_index(stream.chunks[0].language)
@@ -423,7 +430,7 @@ def _next_target(engine: Engine, stream: _ChainStream, start: int, first: bool,
         if end not in measured:
             sentence = stream.sentence(start, end)
             measured[end] = (sentence, engine.durations(sentence, voice=voice, language=language, delivery=delivery, speed=speed,
-                                                        style=style))
+                                                        style=style, timing_style=timing_style))
         return measured[end]
 
     least = engine.min_target_phones

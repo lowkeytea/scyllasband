@@ -58,7 +58,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from .contract import (CONTOUR_INPUT, DELIVERY_MODE_INPUT, GRAPH_CONTRACTS, GRAPH_CONTRACTS_V5_FAMILY, GRAPH_CONTRACT_V4, GRAPH_CONTRACTS_V5_2,
-                       IDENTITY_INPUT, STYLE_INPUT)
+                       DEFAULT_TIMING, IDENTITY_INPUT, STYLE_INPUT, TIMING_GRAPH, timing_styles)
 from .events import frame_events, frames_to_durations, modifier_bits, opening_minimums
 from .g2p_phrases import is_non_acoustic_phone_modifier
 from .g2p import SILENCE, G2PFrontend
@@ -723,6 +723,9 @@ class Engine:
         # gives the same values. [(phones, duration component, context encoder component)], smallest first.
         self.span_buckets = sorted((int(b["phones"]), str(b.get("duration_predictor") or ""), str(b.get("vector_context_encoder") or ""),
                                     str(b.get("pitch_context_encoder") or "")) for b in controls.get("span_buckets") or [])
+        # Optional (controls.timing_styles): the bundle's timing styles {style: its duration graph} and its default style
+        # (:meth:`timing_style`). Without the key the bundle has one timing, the duration_predictor graph.
+        self.timing_default, self.timing_styles = timing_styles(controls)
         self._session_factory = session_factory or self._onnx_session
         self._sessions: dict[str, Any] = {}
         self._lock = threading.RLock()
@@ -760,6 +763,21 @@ class Engine:
             if phones <= width < self.span_width and names[which]:
                 return width, names[which]
         return self.span_width, default
+
+    def timing_style(self, name: str | None = None) -> tuple[str | None, str]:
+        """(style, its duration graph) for the timing style a request names. None, "" or "default" is the bundle's default
+        style: its name and the ``duration_predictor`` graph (None for the name on a bundle that declares no timing
+        styles). Any other name must be a style the bundle declares (``controls.timing_styles``)."""
+        value = "" if name is None else str(name).strip().lower()
+        if value in ("", DEFAULT_TIMING):
+            return self.timing_default, TIMING_GRAPH
+        if not self.timing_styles:
+            raise ValueError(f"This bundle times speech one way: it declares no timing styles (controls.timing_styles), so "
+                             f"timing style {value!r} cannot be asked for")
+        if value not in self.timing_styles:
+            raise ValueError(f"Unknown timing style {value!r}; this bundle has {', '.join(self.timing_styles)} "
+                             f"(default: {self.timing_default})")
+        return value, self.timing_styles[value]
 
     @property
     def max_frames(self) -> int:
@@ -1057,15 +1075,21 @@ class Engine:
 
     # --- synthesis ----------------------------------------------------------------------------------------------------
     def durations(self, sentence: Sentence, *, voice: int, language: int, delivery: tuple[np.ndarray, np.ndarray],
-                  speed: float = 1.0, style: int | None = None) -> list[int]:
-        """Frames per phone of the target. ``style`` (v5): the style row fed to the duration graph; the spoken row by default."""
+                  speed: float = 1.0, style: int | None = None, timing_style: str | None = None) -> list[int]:
+        """Frames per phone of the target. ``style`` (v5): the style row fed to the duration graph; the spoken row by default.
+        ``timing_style``: the timing style whose duration graph predicts them (:meth:`timing_style`); the bundle's default
+        when not given."""
         target = [self.phone_to_id[p] for p in sentence.phones]
         if len(target) > self.span_width:
             raise OverlongError(f"Sentence has {len(target)} phones, but this bundle supports at most {self.span_width}.",
                                 frames=len(target), limit=self.span_width)
         span, segments = balanced_context(sentence.before_ids[-self.context_phones:], target,
                                           sentence.after_ids[:self.context_phones], self.span_width)
-        width, graph = self._span_graph(len(span), 0, "duration_predictor")
+        # The narrower duration graphs a bundle may list (controls.span_buckets) are the default timing style's. Another
+        # style has the one graph the bundle names for it, which runs at the full span width for every span: padding is
+        # masked and positions are absolute, so that gives the values a narrower graph of the style would.
+        graph = self.timing_style(timing_style)[1]
+        width, graph = self._span_graph(len(span), 0, graph) if graph == TIMING_GRAPH else (self.span_width, graph)
         ids, segs, mask = _pad(span, width), _pad(segments, width), _pad([True] * len(span), width, False)
         values, present = self.duration_delivery(sentence.phones, delivery)
         frames = self._run(graph, span_phone_ids=ids, span_segment_ids=segs, span_mask=mask,
@@ -1085,7 +1109,8 @@ class Engine:
                             pitch_steps: int | None = None, pitch_sampler: str | None = None, melody: np.ndarray | None = None,
                             delivery_mode: int | str | None = None, guidance: float = 1.0, pitch_prefix: np.ndarray | None = None,
                             guidance_until: float | None = None, contour: np.ndarray | None = None,
-                            creak_rule: bool | None = None, pitch_follow: float = 1.0, pitch_level: bool = False) -> SentenceResult:
+                            creak_rule: bool | None = None, pitch_follow: float = 1.0, pitch_level: bool = False,
+                            timing_style: str | None = None) -> SentenceResult:
         """``delivery``: (values, present[, pitch shift in semitones[, :meth:`style_pace`]]) from delivery_inputs. ``voice_row``: the duration / flow
         voice row; defaults to the voice index. The pitch predictor draws its noise from ``rng`` before the flow does.
 
@@ -1104,13 +1129,15 @@ class Engine:
         contour; None takes the bundle's default. It applies to spoken targets only, and only on a bundle that declares it.
         ``pitch_follow`` and ``pitch_level``: for a target sung from the score through the bundle's pitch graph, how much of
         the sampled offset from the written note is kept and whether its level is removed first (:func:`sung_pitch_offset`);
-        they change nothing for any other target.
+        they change nothing for any other target. ``timing_style``: the timing style that predicts the durations when
+        none are given (:meth:`timing_style`).
         """
         voice_id = self.voice_index(voice) if voice_row is None else int(voice_row)
         language_id = self.language_index(language)
         mode_id = self.delivery_mode_id(delivery_mode)
         if durations is None:
-            durations = self.durations(sentence, voice=voice_id, language=language_id, delivery=delivery, speed=speed, style=mode_id)
+            durations = self.durations(sentence, voice=voice_id, language=language_id, delivery=delivery, speed=speed, style=mode_id,
+                                       timing_style=timing_style)
         length = int(sum(durations))
         if length <= 0:
             raise ValueError("Predicted zero latent frames; cannot synthesize")

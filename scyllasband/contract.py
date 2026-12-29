@@ -34,6 +34,11 @@ Five graph contracts are accepted:
     a seed gives the same take every time;
   - ``controls.edge_silence`` {default, styles, ramp_samples}: in those styles the audio before a request's first
     sounding phone and after its last one is faded to silence; a request can turn it on or off;
+  - ``controls.timing_styles`` {default, styles: {name: {duration_predictor: component}}}: timing styles. Each style is
+    one duration graph of the bundle, with the duration graph's inputs, and a request may name the style that times its
+    speech; every other graph is the same for all styles. The default style's graph is ``duration_predictor``, so a
+    request that names no style, and a runtime that does not read the key, speak as before. Narrower duration graphs
+    (``controls.span_buckets``) are the default style's: another style runs its own graph at the full span width;
   - ``controls.delivery.duration_pace_default`` {mode: "absent"}: when the pace of a request is 0, the duration graph
     takes the pace slot (delivery slot 1) as absent, value 0; the pitch and flow graphs take the delivery unchanged.
     With ``scale`` {per_unit} beside that mode, the duration graph takes the pace slot as absent at every pace, and the
@@ -116,6 +121,8 @@ VOCODER_INPUTS_V5_2 = ("latents", "latent_mask", "f0", "noise")
 COMPONENT_INPUTS = {"g2p": ("text",), "duration_predictor": DURATION_INPUTS, "vector_context_encoder": CONTEXT_INPUTS,
                     "pitch_context_encoder": CONTEXT_INPUTS}
 OPTIONAL_BUCKET_COMPONENTS = {"vocoder_bigvgan": VOCODER_INPUTS}   # bucket key -> inputs; validated only when a bucket names one
+TIMING_GRAPH = "duration_predictor"   # the duration graph: the default timing style's, and the key a style names its own under
+DEFAULT_TIMING = "default"            # what a request says for the bundle's default timing style; no style may take the name
 REQUIRED_ASSETS = ("phone_vocab", "voice_index", "language_index", "g2p_config", "g2p_tokenizer", "g2p_language_map")
 BACKEND_FORMATS = {"onnx": "onnx", "litert": "litert", "coreml": "coreml", "coreai": "coreai"}
 
@@ -139,6 +146,25 @@ def vector_inputs(graph_contract: str | None) -> tuple[str, ...]:
     if graph_contract in GRAPH_CONTRACTS_V5_FAMILY:
         return VECTOR_INPUTS_V5
     return VECTOR_INPUTS_V4 if graph_contract == GRAPH_CONTRACT_V4 else VECTOR_INPUTS
+
+
+def timing_styles(controls: Mapping[str, Any]) -> tuple[str | None, dict[str, str]]:
+    """``controls.timing_styles``, where a bundle declares it: (its default style, {style: that style's duration graph}) in
+    the manifest's order; (None, {}) for a bundle with one timing. A style's name is lower case and not "default", and the
+    default style's graph is ``duration_predictor``: what a runtime that does not read the key runs."""
+    block = controls.get("timing_styles")
+    if block is None:
+        return None, {}
+    styles = block.get("styles") if isinstance(block, Mapping) else None
+    graphs = ({name: spec.get(TIMING_GRAPH) if isinstance(spec, Mapping) else None for name, spec in styles.items()}
+              if isinstance(styles, Mapping) else {})
+    named = all(isinstance(name, str) and name and name == name.strip().lower() and name != DEFAULT_TIMING
+                and isinstance(graph, str) and graph for name, graph in graphs.items())
+    default = block.get("default") if graphs and named else None
+    if (not isinstance(default, str) or graphs.get(default) != TIMING_GRAPH or block.get("component", TIMING_GRAPH) != TIMING_GRAPH):
+        raise BundleError("Bundle controls.timing_styles must give styles {name: {duration_predictor: component}} under lower-case "
+                          "names other than 'default', and a default among them whose graph is duration_predictor")
+    return default, {str(name): str(graph) for name, graph in graphs.items()}
 
 
 def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
@@ -174,6 +200,9 @@ def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
         for spec in (controls.get("decoders") or {}).values():
             if str(spec.get("component") or "vocoder") != "vocoder":
                 optional_keys[str(spec["component"])] = vocoder_inputs
+    # A timing style's graph (controls.timing_styles) is a duration graph: its inputs, and an artifact for every backend.
+    for graph in timing_styles(controls)[1].values():
+        expected[graph] = expected[TIMING_GRAPH]
     optional: dict[str, tuple[str, ...]] = {}
     # A speech decoder that declares a window (controls.decoders.<name>.window) decodes every length through its window's
     # graph, so a bucket may leave it out; at least one bucket names it.

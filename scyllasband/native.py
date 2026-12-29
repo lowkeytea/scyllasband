@@ -15,8 +15,9 @@ CUDA) stay on the Python engine unless the native engine is asked for.
 A library is found at SCYLLASBAND_NATIVE_LIB, else in scyllasband/_native/<backend>/ (``python -m scyllasband
 build-native``), else in a checkout's libscyllasband/build/<backend>/. It must be ABI 3.1 or later and built for the
 bundle's backend (litert, apple or onnx); a v5 bundle's speech styles (rap) and its own score styles in ``score_parse`` need
-ABI 3.2, turning a bundle's creak rule or edge-silence rule on or off (``creak_rule``, ``edge_silence``) needs ABI 3.3, and
-the pitch settings of a sung request (``pitch_follow``, ``pitch_level``) need ABI 3.4.
+ABI 3.2, turning a bundle's creak rule or edge-silence rule on or off (``creak_rule``, ``edge_silence``) needs ABI 3.3,
+the pitch settings of a sung request (``pitch_follow``, ``pitch_level``) need ABI 3.4, and naming one of a bundle's timing
+styles (``timing_style``) needs ABI 3.5.
 """
 
 from __future__ import annotations
@@ -208,6 +209,10 @@ class NativeLibrary:
             self._declare("scyllasband_test_free", None, [c.c_void_p])
         # ABI 3.4: the pitch settings at the end of the sing request.
         self.has_pitch_settings = minor >= 4
+        # ABI 3.5: the setting for a bundle's timing styles.
+        self.has_timing_styles = minor >= 5
+        if self.has_timing_styles:
+            self._declare("scyllasband_set_timing_style", c.c_int, [c.c_void_p, c.c_char_p])
         self.check_layouts()
 
     def _declare(self, name: str, restype, argtypes) -> None:
@@ -572,6 +577,26 @@ class NativeRuntime:
         """The styles a request may speak in (``style``): spoken, and any other speech style the bundle lists."""
         return list(self.info.get("speech_styles") or ["spoken"])
 
+    def timing_styles(self) -> list[str]:
+        """The timing styles a request may name (``timing_style``), as the bundle lists them; empty for a bundle that times
+        speech one way, and for a library before ABI 3.5."""
+        return list((self.info.get("timing_styles") or {}).get("styles") or [])
+
+    def default_timing_style(self) -> str | None:
+        """The timing style of a request that names none (also asked for as "default"); None where the bundle lists none."""
+        return (self.info.get("timing_styles") or {}).get("default")
+
+    def _timing_style(self, name: str | None) -> bytes | None:
+        """``name`` for the C API (None: the bundle's default). A named style needs a library of ABI 3.5 or later; the
+        library refuses one the bundle does not list."""
+        value = "" if name is None else str(name).strip().lower()
+        if value in ("", "default"):
+            return None
+        if not self.library.has_timing_styles:
+            raise ValueError(f"{self.library.path} is ABI {self.library.version}, which times speech one way; timing style {value} "
+                             "needs ABI 3.5 or later (python -m scyllasband build-native) or --engine python")
+        return _text(value, "timing_style")
+
     def _style(self, style: str | None) -> bytes | None:
         """``style`` for the C API (None: spoken). A style other than spoken needs a library of ABI 3.2 or later."""
         name = "spoken" if style is None else str(style).strip().lower()
@@ -584,12 +609,14 @@ class NativeRuntime:
 
     def synthesize_stream(self, records: Sequence[Mapping[str, Any]], *, normalize: bool = True, progress: TextIO | None = None,
                           style: str | None = None, creak_rule: bool | None = None, edge_silence: bool | None = None,
-                          **options: Any) -> Iterator[StreamingEvent]:
+                          timing_style: str | None = None, **options: Any) -> Iterator[StreamingEvent]:
         """The records spoken target by target, as StreamingEvents (plan, chunk_started, audio_chunk, done). ``style``: a
         speech style of the bundle (:meth:`speech_styles`); the library refuses one the bundle cannot speak. ``creak_rule``:
         and ``edge_silence``: the bundle's creak rule and edge-silence rule on or off for this request (None: the bundle's
-        default); a bundle without the rule ignores it."""
+        default); a bundle without the rule ignores it. ``timing_style``: one of the bundle's timing styles
+        (:meth:`timing_styles`; None or "default": the bundle's default); the library refuses one the bundle does not list."""
         spoken_in = self._style(style)
+        timed_as = self._timing_style(timing_style)
         if (creak_rule is not None or edge_silence is not None) and not self.library.has_creak_switch:
             raise ValueError(f"{self.library.path} is ABI {self.library.version}, which has no switch for these rules; it needs "
                              "ABI 3.3 or later (python -m scyllasband build-native) or --engine python")
@@ -600,6 +627,10 @@ class NativeRuntime:
             if self.library.has_creak_switch:   # the runtime keeps the setting: every request states its own
                 lib.scyllasband_set_creak_rule(self.handle, -1 if creak_rule is None else int(bool(creak_rule)))
                 lib.scyllasband_set_edge_silence(self.handle, -1 if edge_silence is None else int(bool(edge_silence)))
+            if self.library.has_timing_styles:   # kept by the runtime as well: a request that names none goes back to the default
+                status = lib.scyllasband_set_timing_style(self.handle, timed_as)
+                if status:
+                    return status
             if spoken_in is None:
                 return lib.scyllasband_synthesize_records_stream(self.handle, c.byref(request), callback, None)
             return lib.scyllasband_synthesize_records_style_stream(self.handle, c.byref(request), spoken_in, callback, None)
@@ -643,6 +674,9 @@ class NativeRuntime:
         metadata = dict(summary, chunks=chunks, backend=self.backend, engine="native", noise=NOISE["native"])
         if self.info.get("graph_contract") in GRAPH_CONTRACTS_V5_FAMILY:
             metadata.update(style="spoken" if options.get("style") is None else str(options["style"]).strip().lower())
+        if self.timing_styles():
+            named = str(options.get("timing_style") or "").strip().lower()
+            metadata.update(timing_style=self.default_timing_style() if named in ("", "default") else named)
         return SynthesisResult(audio=audio, sample_rate=self.sample_rate, metadata=metadata)
 
     def synthesize(self, request: SynthesisRequest, *, progress: TextIO | None = None) -> SynthesisResult:
@@ -652,7 +686,8 @@ class NativeRuntime:
         sampler = (request.sampler or self.default_sampler).lower()
         result = self.render_records(records, normalize=request.normalize_text, progress=progress, steps=steps, sampler=sampler,
                                      speed=request.speed, seed=request.seed, temperature=request.temperature, style=request.style,
-                                     creak_rule=request.creak_rule, edge_silence=request.edge_silence)
+                                     creak_rule=request.creak_rule, edge_silence=request.edge_silence,
+                                     timing_style=request.timing_style)
         if not result.metadata["chunks"]:
             raise ValueError("Nothing to speak: the text has no words")
         first = result.metadata["chunks"][0]
@@ -775,7 +810,9 @@ class NativeRuntime:
         return dict(backend=self.backend, bundle_dir=str(self.bundle_dir), voices=self.available_voices(), engine="native",
                     noise=NOISE["native"], library=str(self.library.path), abi=self.library.version, accelerator=self.info.get("accelerator"),
                     graph_contract=self.info.get("graph_contract"), singing=bool(singing.get("supported")),
-                    speech_styles=self.speech_styles(), decoders=sorted(singing.get("decoders") or []))
+                    speech_styles=self.speech_styles(), decoders=sorted(singing.get("decoders") or []),
+                    **({} if not self.timing_styles() else dict(timing_styles=dict(default=self.default_timing_style(),
+                                                                                   styles=self.timing_styles()))))
 
 
 # --- choosing the engine -------------------------------------------------------------------------------------------------
