@@ -1340,7 +1340,17 @@ def normalizer_cases() -> list[dict]:
               "Hai 1 nuovo messaggio, 1 studente, 1 ora, 1 casa, 1 milione; capitolo 1 sezione 2; il 1 settembre alle 15:30; 2.500.000.000.",
               "In 1 Stunde: 1 neue Nachricht, 1 Termin, 1 Million, um 1 Uhr, seit 1 Jahr, mit 1 neuen Nachricht, mit 1 neuen Termin, 12:00 Uhr und 00:30 Uhr; Kapitel 1 Abschnitt 2; 1939-1945.",
               "On 1/9/2026, 24/11/2026, the 1st September, The 1st May, 12 May-14 May; at 15:00, 00:00 and 3:00 PM; 5 may be.",
-              "Ngày 1/9/2026, giá 41 093,38 $, 3,14, 0,05, 1500 kWh và lúc 15:30 giờ.", "3,14 et 0,05; 1,75 m; le 1 Septembre; 1 Mai."]
+              "Ngày 1/9/2026, giá 41 093,38 $, 3,14, 0,05, 1500 kWh và lúc 15:30 giờ.", "3,14 et 0,05; 1,75 m; le 1 Septembre; 1 Mai.",
+              # Letters that are not letter names: the end of a contraction before a hyphen, English "a-", elided words
+              # written onto the next, "&c." and "C++".
+              "What's-his-name and Don't-care met the I'm-all-right crowd; he'd-be king, she'll-do, they're-off, we've-won, 's-Hertogenbosch.",
+              "We were a-going to town, a-huntin' and a-fishin'; whack-a-mole, rock-a-bye, pit-a-pat and well-a-day. It's-a me, whoo-a.",
+              "He spelled c-a-t, J-A-X and a-b aloud; an A-list actor, an a-list, vitamin-A, vitamin-a, a-a-men, 'a-going' and \"a-coming\".",
+              "A-HUNTING WE WILL GO, A-B, WHACK-A-MOLE.", "a-", "-a", "a-b", "x-a-y", "é-a-é and a-é",
+              "Th'old oak, th' old oak, TH'OLD OAK, t'other day, T'Challa, o'erflows, o'er the hills, both'ered, 'th'old, with'old, o'ernight, th'9 and t'.",
+              "TH'OLD OAK O'ERFLOWS.", "th'", "o'er", "t'a",
+              "Th' lad took th' road by th' old oak; TH' LAD, th'lad, i' th' head, th'  hills, th' 9, th' universe and th'.", "TH' LAD AND TH' OAK.",
+              "Paper, pens, &c. were sold; ink &c, &c., and R&c. I write C++ and c++; AC++, C+ and C++.", "P&C AND R&C. PENS, &C. AND C++."]
     cases = []
     for language in ("en_us", "en_gb", "es", "it", "fr", "de", "vi"):
         for text in corpus:

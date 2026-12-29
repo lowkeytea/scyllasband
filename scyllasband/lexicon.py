@@ -61,6 +61,8 @@ NONVERBAL_WORDS: dict[str, str] = dict(_NONVERBAL["words"])
 NONVERBAL_PHRASES: dict[str, str] = dict(_NONVERBAL["phrases"])
 NONVERBAL_LANGUAGES = frozenset(_NONVERBAL["locales"])
 PLURAL_SUFFIXES = ("'s", "’s", "s")
+OPENING_MARKS = "\"'([{"   # marks a word entry is also looked up without: before the word, and after it
+CLOSING_MARKS = "\")]}"
 POSSESSIVE_SUFFIXES = ("'s", "’s")
 _SIBILANTS = frozenset("szʃʒ")
 _VOICELESS = frozenset("ptkfθ")
@@ -195,12 +197,17 @@ class Lexicon:
         only initialisms that are never words are spelled."""
         words = self.words.get(language)
         if words:
-            entry = words.get(token.lower())
-            if entry:
-                return entry
+            lowered = token.lower()
+            # The token as written, then without the quotes and brackets around it: an entry may itself begin or end
+            # with an apostrophe ("'ll", "th'"), so a closing apostrophe is taken off last.
+            for word in dict.fromkeys((lowered, lowered.lstrip(OPENING_MARKS), lowered.lstrip(OPENING_MARKS).rstrip(CLOSING_MARKS),
+                                       lowered.lstrip(OPENING_MARKS).rstrip(CLOSING_MARKS + "'"))):
+                entry = words.get(word)
+                if entry:
+                    return entry
             for suffix in POSSESSIVE_SUFFIXES:
-                if token.lower().endswith(suffix):
-                    entry = words.get(token.lower()[:-len(suffix)])
+                if lowered.endswith(suffix):
+                    entry = words.get(lowered[:-len(suffix)])
                     if entry:
                         return entry + possessive_phones(entry)   # "Garcia's"
         table = self.initialisms.get(language)

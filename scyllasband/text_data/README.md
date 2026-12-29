@@ -63,6 +63,9 @@ A spoken form is what the G2P reads, so it may be a respelling where the usual s
   A bundle that uses the table must have every symbol in its phone set.
 - `pronunciations` (English): phones by dialect (`en_us`, `en_gb`) for words the G2P gets wrong, applied by the
   pronunciation lexicon in any case. Phones must be in the model's phone set (others are dropped).
+  A word is matched in any case, as written or without the quotes and brackets around it. An entry may hold an
+  apostrophe where the written word does ("th'", "w'en", "'ll", "c'mon"): dialect spellings and contractions the
+  G2P would otherwise spell letter by letter.
 - `context_pronunciations` (French): phones for a word whose reading depends on the words around it, applied by the
   pronunciation lexicon after the G2P. An entry applies to `word` when the previous word is in `after`, the next word is in
   `before`, or (`phrase_end: true`) the word ends its phrase; the first entry that applies wins, and an entry with phones
@@ -79,6 +82,11 @@ A spoken form is what the G2P reads, so it may be a respelling where the usual s
   `labels` words before a number that make it a label ("Kapitel 1 Abschnitt 2"). After a word in `dative_after` (German
   prepositions), "one" takes `dative_masculine` or `dative_feminine` ("in einer Stunde", "seit einem Jahr").
 - `spell_unlisted`: a word in capitals of `min` to `max` letters with none of `vowels` is spelled too ("PTWC").
+- `elided_prefixes` (English): elided words that may be written onto the next word ("th'old", "t'other", "o'erflows").
+  The normalizer sets such a prefix apart ("th' old"), so that each part is read as a word; closed up, the G2P spells
+  the first letters by name. The prefix needs an entry in `pronunciations` where the G2P does not read it alone.
+- `elided_before_consonants` (English): an elided word and the full word it is read as before a word that begins with
+  a consonant letter ("th' lad" is read "the lad"); before a vowel letter it stays elided ("th' old").
 - `sentence_openers`, `name_leaders`, `feminine_titles`, `ordinals`, `ordinal_suffixes`: word lists the initials, Roman
   numeral and ordinal rules use.
 

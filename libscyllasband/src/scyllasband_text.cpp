@@ -581,8 +581,8 @@ struct LanguageData {
     std::map<std::string, Text> words, one;
     std::map<Text, std::vector<Text>> currency;  // symbol: one, many, minor one, minor many
     std::map<Text, std::string> ordinal_suffixes;
-    std::vector<Text> months, ordinals, year_cues, scale_order, suffix_order;
-    std::vector<std::pair<Text, Text>> symbols;
+    std::vector<Text> months, ordinals, year_cues, scale_order, suffix_order, elided_prefixes;
+    std::vector<std::pair<Text, Text>> symbols, elided_before_consonants;
     std::set<Text> sentence_openers, name_leaders, feminine_titles, regnal_titles, regnal_names, unit_words, spell, capitals_only;
     Text currency_symbols, vowels;
     int64_t unlisted_min = 0, unlisted_max = 0;
@@ -690,6 +690,8 @@ LanguageData language_data(const Json& json) {
     data.regnal_names = text_set(json.get("regnal_names"));
     data.spell = text_set(json.get("initialisms").get("spell"));
     data.capitals_only = text_set(json.get("initialisms").get("capitals_only"));
+    for (const Json& item : json.get("elided_prefixes").elements()) data.elided_prefixes.push_back(u(item.str()));
+    for (const auto& [key, value] : json.get("elided_before_consonants").items()) data.elided_before_consonants.emplace_back(u(key), u(value.str()));
     const Json& unlisted = json.get("spell_unlisted");
     data.unlisted_min = unlisted.get("min").integer();
     data.unlisted_max = unlisted.get("max").integer();
@@ -1166,6 +1168,8 @@ Text expand_abbreviations(const Text& value, const std::string& lang, bool capit
         const Text matched = s.substr(m.start, m.end - m.start);
         const TableForm* form = find_form(table, s, matched, m.start, capitals);
         if (form == nullptr) return matched;
+        // A form that opens with a sign ("&c.") is a word of its own: not the end of "R&C".
+        if (!is_alnum(form->form.front()) && m.start && is_alnum(s[m.start - 1])) return matched;
         const TableEntry& entry = table.entries[form->entry];
         Text spoken = cased(entry.spoken, matched);
         if (entry.ends && form->form.back() == '.' && sentence_ends(s, m.end, lang)) spoken += U".";
@@ -1932,6 +1936,55 @@ Text normalize_text(const Text& text, const std::string& language) {
             return Match{p, p + 2, {}};
         }, [](const Text&, const Match&) { return Text(U"okay"); });
     }
+    if (!data.elided_prefixes.empty()) {
+        // _split_elided_prefixes: an elided word written onto the next ("th'old", "t'other", "o'erflows") is set apart.
+        Text out;
+        std::size_t index = 0;
+        while (index < value.size()) {
+            const char32_t before = index ? value[index - 1] : 0;
+            bool split = false;
+            if (!(index && (is_alnum(before) || is_mark(before) || before == '\'' || before == '_'))) {
+                for (const Text& prefix : data.elided_prefixes) {
+                    const std::size_t end = index + prefix.size();
+                    if (end < value.size() && lower(value.substr(index, prefix.size())) == prefix && is_alpha(value[end])) {
+                        out += value.substr(index, prefix.size());
+                        out.push_back(' ');
+                        index = end;
+                        split = true;
+                        break;
+                    }
+                }
+            }
+            if (!split) out.push_back(value[index++]);
+        }
+        value = out;
+    }
+    if (!data.elided_before_consonants.empty()) {
+        // _restore_elided_words: an elided word is said in full before a word that begins with a consonant letter.
+        Text out;
+        std::size_t index = 0;
+        while (index < value.size()) {
+            const char32_t before = index ? value[index - 1] : 0;
+            bool restored = false;
+            if (!(index && (is_alnum(before) || is_mark(before) || before == '\'' || before == '_'))) {
+                for (const auto& [written, spoken] : data.elided_before_consonants) {
+                    const std::size_t end = index + written.size();
+                    if (end > value.size() || lower(value.substr(index, written.size())) != written) continue;
+                    const std::size_t after = run_end(value, end, is_space);
+                    if (end < after && after < value.size() && is_alpha(value[after]) && Text(U"aeiou").find(lower(value.substr(after, 1))) == Text::npos) {
+                        const Text matched = value.substr(index, written.size());
+                        const bool capitals = std::any_of(matched.begin(), matched.end(), is_upper) && std::none_of(matched.begin(), matched.end(), is_lower);
+                        out += capitals ? upper(spoken) : cased(spoken, matched);
+                        index = end;
+                        restored = true;
+                        break;
+                    }
+                }
+            }
+            if (!restored) out.push_back(value[index++]);
+        }
+        value = out;
+    }
     value = normalize_at_symbols(value, lang);
     // Text written all in capitals: casing tells nothing about names or initialisms, and the result stays in capitals.
     const bool capitals = std::any_of(value.begin(), value.end(), is_upper) && std::none_of(value.begin(), value.end(), is_lower);
@@ -2417,6 +2470,11 @@ Text normalize_text(const Text& text, const std::string& language) {
 
     // _expand_dash_letter_names
     auto dash_word = [](char32_t c) { return c != 0 && (is_alnum(c) || is_mark(c)); };
+    // One letter with no letter, digit or apostrophe on either side.
+    auto single = [&](const Text& s, std::size_t start, std::size_t end) {
+        return end - start == 1 && start < s.size() && is_alpha(s[start]) && !(start && (dash_word(s[start - 1]) || s[start - 1] == '\'')) &&
+               !(end < s.size() && (dash_word(s[end]) || s[end] == '\''));
+    };
     value = substitute(value, [](const Text& s, std::size_t p) -> std::optional<Match> {  // ([A-Za-zÑñ])\s*-\s*
         if (!initial_letter(s[p])) return std::nullopt;
         std::size_t q = run_end(s, p + 1, is_space);
@@ -2425,6 +2483,13 @@ Text normalize_text(const Text& text, const std::string& language) {
     }, [&](const Text& s, const Match& m) {
         char32_t before = m.start ? s[m.start - 1] : 0, after = at(s, m.end);
         if (before == '_' || dash_word(before) || !dash_word(after)) return s.substr(m.start, m.end - m.start);
+        // The end of a contraction ("what's-his-name", "don't-care"), not a letter.
+        if (before == '\'' && m.start > 1 && is_alpha(s[m.start - 2])) return s.substr(m.start, m.end - m.start);
+        if (lang == "en" && s[m.start] == 'a') {
+            // English "a-going", "whack-a-mole": the word, unless letters are being spelled out ("c-a-t").
+            const bool spelled = single(s, m.end, m.end + 1) || (before == '-' && m.start > 1 && single(s, m.start - 2, m.start - 1));
+            if (!spelled) return Text(U"a ");
+        }
         return letter_name(s[m.start], lang) + U" ";
     });
     value = substitute(value, [](const Text& s, std::size_t p) -> std::optional<Match> {  // \s*-\s*([A-Za-zÑñ])
@@ -2436,6 +2501,8 @@ Text normalize_text(const Text& text, const std::string& language) {
     }, [&](const Text& s, const Match& m) {
         char32_t before = m.start ? s[m.start - 1] : 0, after = at(s, m.end);
         if (!dash_word(before) || after == '_' || dash_word(after)) return s.substr(m.start, m.end - m.start);
+        // The middle of "whack-a-mole", once the rule above has set "mole" apart.
+        if (lang == "en" && s[m.end - 1] == 'a' && !single(s, m.start - 1, m.start)) return Text(U" a");
         return U" " + letter_name(s[m.end - 1], lang);
     });
     value = replace_char(value, '-', U" ");

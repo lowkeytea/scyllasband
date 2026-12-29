@@ -807,6 +807,8 @@ class SpokenTextNormalizer:
             # The spoken lexical form is "okay"; keep following punctuation
             # untouched so ``Ok...`` retains its ellipsis boundary.
             value = self._EN_OK_RE.sub("okay", value)
+        value = self._split_elided_prefixes(value, lang)
+        value = self._restore_elided_words(value, lang)
         if self.config.normalize_at_sign:
             value = self._normalize_at_symbols(value, lang)
         # Text written all in capitals: casing tells nothing about names or initialisms, and the result stays in capitals.
@@ -1010,6 +1012,8 @@ class SpokenTextNormalizer:
             if found is None:
                 return match.group(0)
             entry, form = found
+            if not form[0].isalnum() and match.start() and match.string[match.start() - 1].isalnum():
+                return match.group(0)   # a form that opens with a sign ("&c.") is a word of its own: not the end of "R&C"
             spoken = _cased(entry["spoken"], match.group(0))
             if entry.get("ends") and form.endswith(".") and self._sentence_follows(match.string, match.end(), lang):
                 spoken += "."
@@ -1380,19 +1384,91 @@ class SpokenTextNormalizer:
             char.isalnum() or unicodedata.category(char).startswith("M")
         )
 
+    def _split_elided_prefixes(self, text: str, lang: str) -> str:
+        """An elided word written onto the next ("th'old", "t'other", "o'erflows") is set apart, so that each part is
+        read as a word: closed up, the G2P spells the first letters by name."""
+        prefixes = self._data(lang).get("elided_prefixes", ())
+        if not prefixes:
+            return text
+        size = len(text)
+        out, index = [], 0
+        while index < size:
+            if not (index and (self._is_dash_word_char(text[index - 1]) or text[index - 1] in "'_")):
+                for prefix in prefixes:
+                    end = index + len(prefix)
+                    if text[index:end].lower() == prefix and end < size and text[end].isalpha():
+                        out.append(text[index:end] + " ")
+                        index = end
+                        break
+                else:
+                    out.append(text[index])
+                    index += 1
+                continue
+            out.append(text[index])
+            index += 1
+        return "".join(out)
+
+    def _restore_elided_words(self, text: str, lang: str) -> str:
+        """An elided word is said in full before a word that begins with a consonant letter ("th' lad" is read "the lad");
+        before a vowel letter it stays elided ("th' old")."""
+        table = self._data(lang).get("elided_before_consonants", {})
+        if not table:
+            return text
+        size = len(text)
+        out, index = [], 0
+        while index < size:
+            if not (index and (self._is_dash_word_char(text[index - 1]) or text[index - 1] in "'_")):
+                for written, spoken in table.items():
+                    end = index + len(written)
+                    if text[index:end].lower() != written:
+                        continue
+                    after = end
+                    while after < size and text[after].isspace():
+                        after += 1
+                    if end < after < size and text[after].isalpha() and text[after].lower() not in "aeiou":
+                        matched = text[index:end]
+                        out.append(spoken.upper() if matched.isupper() else _cased(spoken, matched))
+                        index = end
+                        break
+                else:
+                    out.append(text[index])
+                    index += 1
+                continue
+            out.append(text[index])
+            index += 1
+        return "".join(out)
+
     def _expand_dash_letter_names(self, text: str, lang: str) -> str:
+        def single(string: str, start: int, end: int) -> bool:
+            """Whether string[start:end] is one letter with no letter, digit or apostrophe on either side."""
+            return (end - start == 1 and string[start].isalpha()
+                    and not (start and (self._is_dash_word_char(string[start - 1]) or string[start - 1] == "'"))
+                    and not (end < len(string) and (self._is_dash_word_char(string[end]) or string[end] == "'")))
+
         def left(match: re.Match[str]) -> str:
-            before = match.string[match.start() - 1] if match.start() else ""
-            after = match.string[match.end()] if match.end() < len(match.string) else ""
+            string, start = match.string, match.start()
+            before = string[start - 1] if start else ""
+            after = string[match.end()] if match.end() < len(string) else ""
             if before == "_" or self._is_dash_word_char(before) or not self._is_dash_word_char(after):
                 return match.group(0)
+            if before == "'" and start > 1 and string[start - 2].isalpha():
+                return match.group(0)   # the end of a contraction ("what's-his-name", "don't-care"), not a letter
+            if lang == "en" and match.group(1) == "a":
+                # English "a-going", "whack-a-mole": the word, unless letters are being spelled out ("c-a-t").
+                spelled = single(string, match.end(), match.end() + 1) or (
+                    before == "-" and start > 1 and single(string, start - 2, start - 1))
+                if not spelled:
+                    return "a "
             return f"{self._letter_name(match.group(1), lang)} "
 
         def right(match: re.Match[str]) -> str:
-            before = match.string[match.start() - 1] if match.start() else ""
-            after = match.string[match.end()] if match.end() < len(match.string) else ""
+            string, start = match.string, match.start()
+            before = string[start - 1] if start else ""
+            after = string[match.end()] if match.end() < len(string) else ""
             if not self._is_dash_word_char(before) or after == "_" or self._is_dash_word_char(after):
                 return match.group(0)
+            if lang == "en" and match.group(1) == "a" and not single(string, start - 1, start):
+                return " a"   # the middle of "whack-a-mole", once the rule above has set "mole" apart
             return f" {self._letter_name(match.group(1), lang)}"
 
         value = self._DASH_LEFT_SINGLE_LETTER_RE.sub(left, text)

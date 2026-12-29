@@ -497,8 +497,19 @@ std::vector<std::string> G2P::lexicon_entry(const Text& token, const std::string
     auto words = lexicon_words_.find(language);
     if (words != lexicon_words_.end()) {
         const Text lowered = lower(token);
-        auto it = words->second.find(encode(lowered));
-        if (it != words->second.end()) return it->second;
+        // The token as written, then without the quotes and brackets around it: an entry may itself begin or end with an
+        // apostrophe ("'ll", "th'"), so a closing apostrophe is taken off last (lexicon.OPENING_MARKS, CLOSING_MARKS).
+        auto opening = [](char32_t c) { return c == '"' || c == '\'' || c == '(' || c == '[' || c == '{'; };
+        auto closing = [](char32_t c) { return c == '"' || c == ')' || c == ']' || c == '}'; };
+        std::size_t first = 0, last = lowered.size(), bare = 0;
+        while (first < last && opening(lowered[first])) ++first;
+        while (last > first && closing(lowered[last - 1])) --last;
+        bare = last;
+        while (bare > first && (closing(lowered[bare - 1]) || lowered[bare - 1] == '\'')) --bare;
+        for (const Text& word : {lowered, lowered.substr(first), lowered.substr(first, last - first), lowered.substr(first, bare - first)}) {
+            auto it = words->second.find(encode(word));
+            if (it != words->second.end()) return it->second;
+        }
         // A possessive "'s" on a word entry ("Garcia's"): lexicon.possessive_phones.
         for (const Text& suffix : {Text(U"'s"), Text(U"\u2019s")}) {
             if (lowered.size() <= suffix.size() || lowered.compare(lowered.size() - suffix.size(), suffix.size(), suffix) != 0) continue;
