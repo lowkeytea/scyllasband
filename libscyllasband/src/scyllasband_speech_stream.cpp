@@ -280,8 +280,9 @@ struct Target {
 };
 
 // The next target of `stream` from `start`: its end, sentence and durations. `style`: the style row the durations are predicted for.
+// `timing_style`: the timing style whose duration graph predicts them (empty: the bundle's default).
 Target next_target(Engine& engine, ChainStream& stream, std::size_t start, bool first, const DeliveryTensors& delivery, double speed,
-                   int64_t style) {
+                   int64_t style, const std::string& timing_style) {
     const int64_t shortest = engine.min_target_frames(), longest = engine.max_target_frames();
     const int64_t voice = engine.voice_index(stream.front().voice), language = engine.language_index(stream.front().language);
     std::map<std::size_t, Target> measured;  // the window's measurement is reused when the chosen end is the same silence
@@ -289,7 +290,7 @@ Target next_target(Engine& engine, ChainStream& stream, std::size_t start, bool 
         auto found = measured.find(end);
         if (found != measured.end()) return found->second;
         Target target{end, stream.sentence(start, end), {}};
-        target.durations = engine.durations(target.sentence, voice, language, delivery, speed, style);
+        target.durations = engine.durations(target.sentence, voice, language, delivery, speed, style, timing_style);
         measured.emplace(end, target);
         return target;
     };
@@ -369,6 +370,7 @@ StreamSettings stream_settings(const Engine& engine, const SynthesisOptions& opt
     if (!std::isfinite(options.temperature)) throw std::invalid_argument("temperature must be finite");
     if (!std::isfinite(options.pause_ms)) throw std::invalid_argument("pause_ms must be finite");
     engine.speech_style(options.style);  // an unknown or sung style is refused before anything is spoken
+    engine.timing_style(options.timing_style);  // and so is a timing style the bundle does not have
     return StreamSettings{sampler, options.steps > 0 ? options.steps : engine.default_steps()};
 }
 
@@ -516,6 +518,8 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
     // Every chain's delivery is checked against the style (rap takes no intensity, and a pace only as a length scale the bundle declares) before anything is spoken.
     for (const PlanChunk& chunk : plan.chunks) style_delivery(engine, options.style, chunk);
     const int64_t mode = engine.speech_style(options.style).first;  // the style's row, for the duration, pitch and flow graphs
+    // The timing style whose duration graph times every target ("" on a bundle that declares none).
+    const std::string timing = engine.timing_style(options.timing_style).first;
     const std::string style_name = unicode::encode(unicode::lower(unicode::strip(unicode::decode(options.style))));
     const bool edges = engine.edge_silence_rule() && engine.edge_silence_rule()->styles.count(style_name.empty() ? "spoken" : style_name) &&
                        options.edge_silence.value_or(engine.edge_silence_rule()->on_by_default);
@@ -577,7 +581,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
         }
         std::size_t start = 0;
         while (true) {
-            Target target = next_target(engine, stream, start, spoken == 0, delivery, options.speed, mode);
+            Target target = next_target(engine, stream, start, spoken == 0, delivery, options.speed, mode, timing);
             const PlanChunk chunk = stream.target_chunk(start, target.end);
             const std::optional<uint64_t> seed = options.seed ? std::optional<uint64_t>(*options.seed + static_cast<uint64_t>(chunk.index)) : std::nullopt;
             send(StreamEvent{StreamEvent::kChunkStarted, &chunk, 0, nullptr, chunk.to_json()});
@@ -689,6 +693,7 @@ Json synthesize_plan_stream(Engine& engine, const Plan& plan, const SynthesisOpt
             metadata.set("chunk", chunk.to_json());
             for (const auto& [key, value] : result.metadata.items()) metadata.set(key, value);
             metadata.set("seed", seed ? Json(static_cast<int64_t>(*seed)) : Json());
+            if (!timing.empty()) metadata.set("timing_style", Json(timing));
             if (!edged.is_null()) metadata.set("edge_silence", edged);
             if (!joined_at.is_null()) metadata.set("join", joined_at);
             metadata.set("delivery", resolved);

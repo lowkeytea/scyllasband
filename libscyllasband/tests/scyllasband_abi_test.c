@@ -110,6 +110,13 @@ int main(int argc, char** argv) {
             ++failures;
         }
     }
+    /* 3.5.0 adds the timing-style setting; like the other settings it needs a runtime. */
+    ScyllasBandStatus (*set_timing)(ScyllasBandRuntime*, const char*) =
+        (ScyllasBandStatus (*)(ScyllasBandRuntime*, const char*))dlsym(library, "scyllasband_set_timing_style");
+    if (!set_timing || set_timing(NULL, NULL) != SCYLLASBAND_ERROR_INVALID_ARGUMENT) {
+        fprintf(stderr, "FAIL scyllasband_set_timing_style is not exported or took no runtime\n");
+        ++failures;
+    }
     if (failures) return 1;
     printf("abi: 3.0.0 layouts and %d symbols ok (library %s)\n", checked, version ? version() : "?");
     return 0;

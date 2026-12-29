@@ -32,8 +32,9 @@ extern "C" {
    (scyllasband_synthesize_records_style_stream) and scyllasband_score_parse_for; every 3.1.0 type and function is unchanged.
    3.3.0 adds scyllasband_set_creak_rule and scyllasband_set_edge_silence; every 3.2.0 type and function is unchanged.
    3.4.0 adds pitch_follow and pitch_level at the end of ScyllasBandSingRequest; a request of the 3.1.0 size is still taken
-   (its struct_size tells the two apart), and every other 3.3.0 type and function is unchanged. */
-#define SCYLLASBAND_ABI_VERSION "3.4.0"
+   (its struct_size tells the two apart), and every other 3.3.0 type and function is unchanged. 3.5.0 adds
+   scyllasband_set_timing_style; every 3.4.0 type and function is unchanged. */
+#define SCYLLASBAND_ABI_VERSION "3.5.0"
 
 typedef struct ScyllasBandRuntime ScyllasBandRuntime;
 
@@ -139,7 +140,8 @@ SCYLLASBAND_API void scyllasband_runtime_destroy(ScyllasBandRuntime* runtime);
    "speech_styles_with_pace": [style] (the speech styles a record may give a pace in: every style trained with intensity and
    pace, and those of speech_styles_without_controls on a bundle that scales their durations by it), "creak_rule": {"default": true or false} (only on a bundle that declares a creak rule; see
    scyllasband_set_creak_rule), "edge_silence": {"default": true or false, "styles": [style]} (only on a bundle that declares
-   an edge-silence rule; see scyllasband_set_edge_silence), "singing": {"supported", "styles", "style_modes": {style: mode} (the mode each
+   an edge-silence rule; see scyllasband_set_edge_silence), "timing_styles": {"default": style, "styles": [style]} (only on a
+   bundle that declares timing styles; see scyllasband_set_timing_style), "singing": {"supported", "styles", "style_modes": {style: mode} (the mode each
    score style sings in; styles that share a mode are names of one style), "decoders", "default_decoder", "sampler", "steps", "guidance",
    "pitch_settings" (true where pitch_follow and pitch_level of a sing request act: the bundle samples the pitch contour from the score),
    "voice_midi_center": {voice: MIDI pitch}, "register_band": [below, above] (semitones around the centre the register aims
@@ -219,6 +221,15 @@ SCYLLASBAND_API ScyllasBandStatus scyllasband_set_creak_rule(ScyllasBandRuntime*
    rule, 0 turns it off, a negative value goes back to the bundle's default. The setting belongs to the runtime and is read by
    each speech request as it starts. A bundle without the rule ignores it; singing never uses it. */
 SCYLLASBAND_API ScyllasBandStatus scyllasband_set_edge_silence(ScyllasBandRuntime* runtime, int32_t enabled);
+
+/* ABI 3.5.0. A bundle may declare timing styles (manifest controls.timing_styles; scyllasband_voices_json "timing_styles"):
+   each is one duration graph of the bundle, and the style in use decides when the words of a spoken request fall; every
+   other graph is the same for all styles. `name`: one of the bundle's styles, or NULL, "" or "default" for the bundle's
+   default (the state of a new runtime). A name the bundle does not declare, and any name but those three on a bundle
+   without timing styles, is refused with SCYLLASBAND_ERROR_INVALID_ARGUMENT and the setting stays as it was. The setting
+   belongs to the runtime and is read by each speech request as it starts; audio events state the style in their metadata
+   ("timing_style", on a bundle that declares styles). Singing is timed by its score and never uses it. */
+SCYLLASBAND_API ScyllasBandStatus scyllasband_set_timing_style(ScyllasBandRuntime* runtime, const char* name);
 
 /* --- singing (ABI 3.1.0; bundles whose voices_json "singing.supported" is true) ------------------------------------------
 

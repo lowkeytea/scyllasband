@@ -213,6 +213,15 @@ styles it names, the audio before the first sounding phone of a request and afte
 the first and the last target of a stream and never between targets. `scyllasband_set_edge_silence(runtime, enabled)`
 switches it the same way.
 
+### Timing styles (ABI 3.5)
+
+A bundle may declare timing styles (`controls.timing_styles` in its manifest; `scyllasband_voices_json` then has
+`"timing_styles": {"default", "styles"}`): each style is one duration graph of the bundle, and the style in use decides
+when the words of a spoken request fall; every other graph is the same for all styles.
+`scyllasband_set_timing_style(runtime, name)` picks a style for the speech requests that start afterwards; `NULL`, `""`
+or `"default"` goes back to the bundle's default. A name the bundle does not declare is refused, and so is any other
+name on a bundle without timing styles. Singing is timed by its score.
+
 ### Singing (ABI 3.1)
 
 A bundle that sings (v4 and `_v5_2`; `voices_json` → `"singing": {"supported": true, ...}`) sings a melody score:
@@ -285,7 +294,8 @@ renders the 71 s song in 19 s at 764 MB, against 71 s on its CPU.
 init function so a caller built against another layout gets an error instead of misread fields. Every 3.0.0 type and
 function is unchanged in 3.1 (`scyllasband_abi` checks it), 3.2 adds two functions and 3.3 two more, and neither changes a
 type. 3.4 adds two fields at the end of `ScyllasBandSingRequest` and still takes a request of the earlier size, with the
-new fields at their defaults, so a caller built against 3.0 to 3.3 runs on a 3.4 library as it is.
+new fields at their defaults, so a caller built against 3.0 to 3.3 runs on a 3.4 library as it is. 3.5 adds one
+function and changes no type.
 
 ## Build
 
@@ -369,6 +379,7 @@ through `scyllasband_synthesize_records_style_stream`; a style the bundle cannot
 Without `--style` the tool speaks through `scyllasband_synthesize` as before.
 `--no-creak-rule` and `--no-edge-silence` turn off the creak rule and the edge-silence rule of a bundle that declares one
 (`scyllasband_set_creak_rule`, `scyllasband_set_edge_silence`); they have no effect on other bundles.
+`--timing-style` times the speech in one of the bundle's timing styles (`scyllasband_set_timing_style`).
 
 ## Tests
 

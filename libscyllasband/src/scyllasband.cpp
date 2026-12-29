@@ -96,10 +96,12 @@ std::optional<bool> rule_setting(const std::atomic<int32_t>& setting) {
     return value < 0 ? std::nullopt : std::optional<bool>(value != 0);
 }
 
-// The runtime's creak-rule and edge-silence settings, for a speech request that starts now.
-void apply_rule_settings(const ScyllasBandRuntime* runtime, SynthesisOptions& options) {
+// The runtime's creak-rule, edge-silence and timing-style settings, for a speech request that starts now.
+void apply_rule_settings(ScyllasBandRuntime* runtime, SynthesisOptions& options) {
     options.creak_rule = rule_setting(runtime->creak_rule);
     options.edge_silence = rule_setting(runtime->edge_silence);
+    std::lock_guard<std::mutex> lock(runtime->settings_mutex);
+    options.timing_style = runtime->timing_style;
 }
 
 Json annotate(Engine& engine, Json metadata, const SynthesisOptions& options, const std::string& language, const Json& delivery, int steps,
@@ -115,6 +117,7 @@ Json annotate(Engine& engine, Json metadata, const SynthesisOptions& options, co
     metadata.set("speed", Json(options.speed));
     metadata.set("seed", options.seed ? Json(static_cast<int64_t>(*options.seed)) : Json());
     if (engine.v5()) metadata.set("style", Json("spoken"));  // a ScyllasBandRequest has no style: records requests can name one
+    if (!engine.timing_styles().empty()) metadata.set("timing_style", Json(engine.timing_style(options.timing_style).first));
     return metadata;
 }
 
@@ -193,6 +196,14 @@ ScyllasBandStatus scyllasband_runtime_create(const ScyllasBandRuntimeOptions* op
             edge.set("default", Json(engine.edge_silence_rule()->on_by_default));
             edge.set("styles", Json::array_of(std::vector<std::string>(engine.edge_silence_rule()->styles.begin(), engine.edge_silence_rule()->styles.end())));
             info.set("edge_silence", edge);
+        }
+        if (!engine.timing_styles().empty()) {
+            Json timing{Json::Object{}};
+            std::vector<std::string> names;
+            for (const auto& [style, graph] : engine.timing_styles()) names.push_back(style);
+            timing.set("default", Json(engine.default_timing_style()));
+            timing.set("styles", Json::array_of(names));
+            info.set("timing_styles", timing);
         }
         info.set("singing", singing_info(engine));
         runtime->voices_json = info.dump();
@@ -333,6 +344,16 @@ ScyllasBandStatus scyllasband_set_edge_silence(ScyllasBandRuntime* runtime, int3
     });
 }
 
+ScyllasBandStatus scyllasband_set_timing_style(ScyllasBandRuntime* runtime, const char* name) {
+    return guarded([&] {
+        require(runtime != nullptr, "runtime is required");
+        // A style the bundle does not declare is refused here, and the setting stays as it was.
+        const std::string style = runtime->engine->timing_style(name ? name : "").first;
+        std::lock_guard<std::mutex> lock(runtime->settings_mutex);
+        runtime->timing_style = style;
+    });
+}
+
 void scyllasband_cancel(ScyllasBandRuntime* runtime) {
     if (runtime != nullptr) runtime->engine->request_cancel();
 }
@@ -441,7 +462,8 @@ int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime* runtime, const 
         }
         if (noise == nullptr) {
             std::vector<int> durations = forced.empty()
-                ? engine.durations(sentence, engine.voice_index(voice), engine.language_index(language), delivery, speed, style)
+                ? engine.durations(sentence, engine.voice_index(voice), engine.language_index(language), delivery, speed, style,
+                                   request.get("timing_style").str())
                 : forced;
             out.set("durations", Json::array_of(durations));
             *out_json = copy_string(out.dump());
@@ -482,6 +504,7 @@ int32_t scyllasband_test_synthesize_sentence(ScyllasBandRuntime* runtime, const 
         sentence_request.sung = is_sung || !engine.v5() ? &sung_with_contour : nullptr;
         if (request.get("creak_rule").type() == Json::Type::boolean) sentence_request.creak_rule = request.get("creak_rule").boolean();
         sentence_request.mode = style;
+        sentence_request.timing_style = request.get("timing_style").str();
         sentence_request.pitch_prefix = &pitch_prefix;
         sentence_request.pitch_prefix_frames = static_cast<int64_t>(pitch_prefix.size() / 2);
         SentenceResult result = engine.synthesize_sentence(sentence, sentence_request);

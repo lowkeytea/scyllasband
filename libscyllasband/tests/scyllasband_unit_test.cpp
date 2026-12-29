@@ -17,6 +17,7 @@
 #include <functional>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <map>
 #include <memory>
 #include <optional>
@@ -185,7 +186,8 @@ void unicode_suite(const Json& fixture) {
 
 // Graph stand-ins for the fake bundle of tests/test_runtime.py (_FakeGraphs): G2P characters become phones of the same
 // letter, every span position lasts `frames_per_phone`, the flow velocity is minus its input and the vocoder returns
-// frames * 512 - 256 samples of 0.1.
+// frames * 512 - 256 samples of 0.1. A duration graph under another name (tests/test_timing_styles.py _TimedGraphs): a
+// narrower copy of the graph (duration_predictor_<phones>) lasts like the graph itself, any other one frame more a phone.
 // What the fake graphs were called with: the component, the style row (the duration graph's style_id, the pitch and flow
 // graphs' delivery_mode_id; -1 where the graph has no such input), whether intensity or pace was set, the identity vector's
 // first value (v5), whether the pace slot was set, the intensity and pace slots' values, and for flow calls whether the melody
@@ -208,6 +210,7 @@ struct FakeCall {
     std::array<float, 5> slots{};
     std::array<bool, 5> slots_set{};
     double noise_sum = 0.0;     // flow calls: the sum of the noise input
+    int64_t span = 0;           // duration calls: the span width the graph ran at
 };
 
 class FakeGraph : public Graph {
@@ -226,7 +229,9 @@ public:
             FakeCall call{name_};
             // The style row is the last input where the contract has one, the identity vector (v5) the one before it.
             const bool flow = name_.rfind("vector_estimator", 0) == 0, pitch = name_.rfind("pitch_estimator", 0) == 0;
-            const std::size_t plain = flow ? 17 : pitch ? 14 : name_ == "duration_predictor" ? 7 : 0;
+            const bool duration = name_.rfind("duration_predictor", 0) == 0;
+            const std::size_t plain = flow ? 17 : pitch ? 14 : duration ? 7 : 0;
+            if (duration) call.span = first.shape.back();
             if (plain) {
                 const uint8_t* set = static_cast<const uint8_t*>(inputs[6].data);
                 call.present = std::any_of(set, set + 5, [](uint8_t value) { return value != 0; });
@@ -276,7 +281,12 @@ public:
             log_->push_back(call);
         }
         if (name_.rfind("g2p", 0) == 0) return g2p(static_cast<const int64_t*>(first.data), count);
-        if (name_ == "duration_predictor") return GraphOutput{first.shape, std::vector<float>(count, frames_per_phone_)};
+        if (name_.rfind("duration_predictor", 0) == 0) {
+            const std::string rest = name_.substr(std::string("duration_predictor").size());
+            const bool copy = rest.empty() || (rest.size() > 1 && rest[0] == '_' &&
+                                               std::all_of(rest.begin() + 1, rest.end(), [](unsigned char ch) { return std::isdigit(ch) != 0; }));
+            return GraphOutput{first.shape, std::vector<float>(count, frames_per_phone_ + (copy ? 0.0f : 1.0f))};
+        }
         if (name_ == "vector_context_encoder") return GraphOutput{{1, 512}, std::vector<float>(512, 0.0f)};
         if (name_ == "pitch_context_encoder") return GraphOutput{{1, 384}, std::vector<float>(384, 0.0f)};
         if (name_.rfind("vector_estimator", 0) == 0 || name_.rfind("pitch_estimator", 0) == 0 || name_.rfind("sung_pitch_estimator", 0) == 0) {
@@ -565,6 +575,54 @@ void singing_suite(const Json& fixture) {
     }
     const Json& bundles = fixture.get("bundles");
     const FakeBundle v4(bundles.get("v4")), guided(bundles.get("v4_guided")), speech(bundles.get("v4_speech")), v3(bundles.get("v3"));
+    // A bundle without timing styles (controls.timing_styles) has one timing: the default is the duration_predictor graph,
+    // and any named style is refused.
+    for (const char* name : {"v4", "v3"}) {
+        std::vector<FakeCall> log;
+        auto engine = fake_engine(std::string(name) == "v4" ? v4 : v3, bundles.get(name), &log);
+        bool refused = false;
+        try {
+            engine->timing_style("brisk");
+        } catch (const std::invalid_argument& error) {
+            refused = std::string(error.what()).find("declares no timing styles") != std::string::npos;
+        }
+        expect(engine->timing_styles().empty() && engine->default_timing_style().empty() && refused &&
+                   engine->timing_style("").second == "duration_predictor" && engine->timing_style(" Default ").first.empty(),
+               std::string("a ") + name + " bundle has one timing");
+        std::vector<std::vector<int64_t>> timed;
+        for (const char* style : {"", "default"}) {
+            SynthesisOptions options;
+            options.text = "hello wow.";
+            options.voice = "scylla";
+            options.steps = 1;
+            options.seed = 0;
+            options.timing_style = style;
+            synthesize_stream(*engine, options, [&](const StreamEvent& event) {
+                if (event.type == StreamEvent::kAudio) {
+                    timed.push_back(ints(event.metadata.get("durations")));
+                    expect(!event.metadata.has("timing_style"), std::string("a ") + name + " target states no timing style");
+                }
+                return true;
+            });
+        }
+        bool plain_graph = !log.empty();
+        for (const FakeCall& call : log) plain_graph = plain_graph && (call.name.rfind("duration_predictor", 0) != 0 || call.name == "duration_predictor");
+        expect(timed.size() >= 2 && timed.size() % 2 == 0 && plain_graph &&
+                   std::equal(timed.begin(), timed.begin() + static_cast<std::ptrdiff_t>(timed.size() / 2), timed.begin() + static_cast<std::ptrdiff_t>(timed.size() / 2)),
+               std::string("a ") + name + " bundle is timed by its duration graph, named or not");
+        refused = false;
+        try {
+            SynthesisOptions options;
+            options.text = "hello wow.";
+            options.voice = "scylla";
+            options.steps = 1;
+            options.timing_style = "brisk";
+            synthesize_stream(*engine, options, [](const StreamEvent&) { return true; });
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, std::string("a ") + name + " bundle refuses a named timing style");
+    }
     for (const Json& c : fixture.get("plans").elements()) {
         auto engine = fake_engine(v4, bundles.get("v4"));
         PlanSettings settings;
@@ -2234,6 +2292,219 @@ void v5_2_suite(const Json& fixture) {
     }
 }
 
+// A bundle's files with timing styles (controls.timing_styles): `block` as the manifest's key, a component for each name in
+// `graphs` (a copy of the duration graph's), and `span_buckets` where given.
+Json with_timing_styles(const Json& files, const Json& block, const std::vector<std::string>& graphs, const Json& span_buckets = Json()) {
+    Json out = files, manifest = files.get("manifest.json");
+    Json controls = manifest.get("controls"), components = manifest.get("components");
+    for (const std::string& graph : graphs) components.set(graph, components.get("duration_predictor"));
+    if (!block.is_null()) controls.set("timing_styles", block);
+    if (!span_buckets.is_null()) controls.set("span_buckets", span_buckets);
+    manifest.set("controls", controls);
+    manifest.set("components", components);
+    out.set("manifest.json", manifest);
+    return out;
+}
+
+// One fixture stream spoken in `timing_style`: its targets as the fixture has them, and its graph calls once the duration
+// graph `renamed` is read as duration_predictor.
+bool stream_as_fixture(Engine& engine, std::vector<FakeCall>& log, const Json& c, const std::string& timing_style, const std::string& stated,
+                       const std::string& renamed, std::string* detail) {
+    SynthesisOptions options;
+    options.steps = 1;
+    options.seed = 0;
+    options.timing_style = timing_style;
+    std::vector<std::pair<Json, std::size_t>> spoken;
+    const Plan plan = plan_records(engine, c.get("records"));
+    log.clear();
+    synthesize_plan_stream(engine, plan, options, [&](const StreamEvent& event) {
+        if (event.type == StreamEvent::kAudio) spoken.emplace_back(event.metadata, event.audio->size());
+        return true;
+    });
+    const auto& want = c.get("targets").elements();
+    *detail = std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size());
+    if (spoken.size() != want.size()) return false;
+    for (std::size_t i = 0; i < want.size(); ++i) {
+        const Json& got = spoken[i].first;
+        const Json& w = want[i];
+        if (got.get("chunk").get("chunk_id").str() != w.get("chunk_id").str() || strings(got.get("phones")) != strings(w.get("phones")) ||
+            ints(got.get("durations")) != ints(w.get("durations")) || static_cast<int64_t>(spoken[i].second) != w.get("samples").integer() ||
+            got.get("latent_frames").integer(-1) != w.get("latent_frames").integer(-2) || got.get("timing_style").str() != stated ||
+            got.has("timing_style") != !stated.empty()) {
+            *detail = "target " + std::to_string(i) + ": " + got.dump().substr(0, 400);
+            return false;
+        }
+    }
+    std::vector<FakeCall> calls = log;
+    std::size_t timed = 0;
+    for (FakeCall& call : calls) {
+        if (call.name.rfind("duration_predictor", 0) != 0) continue;
+        ++timed;
+        if (call.name != renamed) {
+            *detail = "a duration call ran " + call.name + ", expected " + renamed;
+            return false;
+        }
+        call.name = "duration_predictor";
+    }
+    if (timed == 0) {
+        *detail = "no duration call";
+        return false;
+    }
+    return same_calls(calls, c.get("calls"), detail);
+}
+
+// Timing styles (controls.timing_styles) on the fake v5_3 bundle: a request that names no style speaks as the fixture's
+// streams do, a named style is timed by its own graph (which lasts one frame more a phone: the fixture's stream at two
+// frames a phone), and the names and blocks that are refused.
+void timing_styles_checks(const Json& fixture) {
+    const Json& marked = fixture.get("bundles").get("marked");
+    const Json block = Json::parse(R"({"default": "steady", "component": "duration_predictor", "styles": {
+        "steady": {"duration_predictor": "duration_predictor"}, "brisk": {"duration_predictor": "duration_predictor_brisk"}}})");
+    const Json styled_files = with_timing_styles(marked, block, {"duration_predictor_brisk"});
+    const FakeBundle styled(styled_files), plain(marked);
+    {
+        auto engine = fake_engine(styled, styled_files);
+        const auto& styles = engine->timing_styles();
+        expect(styles.size() == 2 && styles[0] == std::make_pair(std::string("steady"), std::string("duration_predictor")) &&
+                   styles[1] == std::make_pair(std::string("brisk"), std::string("duration_predictor_brisk")) && engine->default_timing_style() == "steady",
+               "the bundle's timing styles in its order, and the default");
+        for (const char* name : {"", "default", " Default ", "steady", "STEADY"}) {
+            expect(engine->timing_style(name) == std::make_pair(std::string("steady"), std::string("duration_predictor")),
+                   std::string("timing style '") + name + "' is the default");
+        }
+        expect(engine->timing_style(" Brisk ") == std::make_pair(std::string("brisk"), std::string("duration_predictor_brisk")), "a named timing style");
+        std::string message;
+        try {
+            engine->timing_style("quick");
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        expect(message == "Unknown timing style 'quick'; this bundle has steady, brisk (default: steady)", "an unknown timing style names the bundle's: " + message);
+        auto without = fake_engine(plain, marked);
+        message.clear();
+        try {
+            without->timing_style("brisk");
+        } catch (const std::invalid_argument& error) {
+            message = error.what();
+        }
+        expect(without->timing_styles().empty() && without->timing_style("default") == std::make_pair(std::string(), std::string("duration_predictor")) &&
+                   message.find("declares no timing styles") != std::string::npos,
+               "a bundle without the key has one timing: " + message);
+    }
+    for (const Json& c : fixture.get("streams").elements()) {
+        if (c.get("bundle").str() != "marked") continue;
+        const double frames = c.get("frames_per_phone").num();
+        const std::string name = "timing styles, stream '" + c.get("name").str() + "'";
+        std::string detail;
+        for (const char* style : {"", "default", "steady"}) {
+            std::vector<FakeCall> log;
+            auto engine = fake_engine(styled, styled_files, &log, static_cast<float>(frames));
+            expect(stream_as_fixture(*engine, log, c, style, "steady", "duration_predictor", &detail),
+                   name + " in the default style ('" + style + "') is as without the key (" + detail + ")");
+        }
+        std::vector<FakeCall> log;
+        auto without = fake_engine(plain, marked, &log, static_cast<float>(frames));
+        expect(stream_as_fixture(*without, log, c, "default", "", "duration_predictor", &detail), name + " on the bundle without the key (" + detail + ")");
+        bool refused = false;
+        log.clear();
+        try {
+            stream_as_fixture(*without, log, c, "brisk", "", "duration_predictor", &detail);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused && log.empty(), name + ": a bundle without the key refuses a named style before any graph runs");
+        if (frames == 2.0) {  // the style's graph at one frame a phone gives the two frames the fixture's graph gave
+            auto engine = fake_engine(styled, styled_files, &log, 1.0f);
+            expect(stream_as_fixture(*engine, log, c, "brisk", "brisk", "duration_predictor_brisk", &detail), name + " in the other style (" + detail + ")");
+            refused = false;
+            log.clear();
+            try {
+                stream_as_fixture(*engine, log, c, "quick", "", "duration_predictor", &detail);
+            } catch (const std::invalid_argument&) {
+                refused = true;
+            }
+            expect(refused && log.empty(), name + ": an unknown style is refused before any graph runs");
+        }
+    }
+    {
+        // A target without given durations, and the durations alone.
+        std::vector<FakeCall> log;
+        auto engine = fake_engine(styled, styled_files, &log);
+        Sentence sentence;
+        sentence.phones = {"<sil>", "a", "b", "<sil>"};
+        const DeliveryTensors delivery = engine->delivery_tensors("scylla", Delivery::parse(nullptr));
+        const std::vector<int> steady = engine->durations(sentence, engine->voice_index("scylla"), engine->language_index("en_us"), delivery, 1.0),
+                               brisk = engine->durations(sentence, engine->voice_index("scylla"), engine->language_index("en_us"), delivery, 1.0, std::nullopt, "brisk");
+        bool doubled = steady.size() == brisk.size() && !steady.empty();
+        for (std::size_t i = 0; doubled && i < steady.size(); ++i) doubled = brisk[i] == 2 * steady[i];
+        expect(doubled && log.size() == 2 && log[0].name == "duration_predictor" && log[1].name == "duration_predictor_brisk" && log[1].span == log[0].span,
+               "the durations of a target in each timing style");
+    }
+    {
+        // Narrower duration graphs (controls.span_buckets) are the default style's: another style runs its own graph at the
+        // full span width.
+        const Json narrow_files = with_timing_styles(marked, block, {"duration_predictor_brisk", "duration_predictor_32"},
+                                                     Json::parse(R"([{"phones": 32, "duration_predictor": "duration_predictor_32"}])"));
+        const FakeBundle narrow(narrow_files);
+        std::vector<FakeCall> log;
+        auto engine = fake_engine(narrow, narrow_files, &log);
+        std::set<std::pair<std::string, int64_t>> ran[2];
+        std::size_t index = 0;
+        for (const char* style : {"", "brisk"}) {
+            SynthesisOptions options;
+            options.text = "ab oh.";
+            options.voice = "scylla";
+            options.steps = 1;
+            options.seed = 0;
+            options.timing_style = style;
+            log.clear();
+            synthesize_stream(*engine, options, [](const StreamEvent&) { return true; });
+            for (const FakeCall& call : log) {
+                if (call.name.rfind("duration_predictor", 0) == 0) ran[index].emplace(call.name, call.span);
+            }
+            ++index;
+        }
+        expect(ran[0] == std::set<std::pair<std::string, int64_t>>{{"duration_predictor_32", 32}} &&
+                   ran[1] == std::set<std::pair<std::string, int64_t>>{{"duration_predictor_brisk", 64}},
+               "narrower duration graphs are the default style's; another style runs at the full span width");
+    }
+    // What a bundle must give with the key.
+    const std::vector<std::pair<std::string, std::string>> broken = {
+        {"no styles", R"({"default": "steady", "styles": {}})"},
+        {"a default that is no style", R"({"default": "quick", "styles": {"steady": {"duration_predictor": "duration_predictor"}}})"},
+        {"a default on another graph", R"({"default": "brisk", "styles": {"steady": {"duration_predictor": "duration_predictor"}, "brisk": {"duration_predictor": "duration_predictor_brisk"}}})"},
+        {"no default", R"({"styles": {"steady": {"duration_predictor": "duration_predictor"}}})"},
+        {"another component", R"({"default": "steady", "component": "pitch_estimator", "styles": {"steady": {"duration_predictor": "duration_predictor"}}})"},
+        {"a style without a graph", R"({"default": "steady", "styles": {"steady": {"duration_predictor": "duration_predictor"}, "brisk": {}}})"},
+        {"a style named default", R"({"default": "steady", "styles": {"steady": {"duration_predictor": "duration_predictor"}, "default": {"duration_predictor": "duration_predictor_brisk"}}})"},
+        {"a name in capitals", R"({"default": "steady", "styles": {"steady": {"duration_predictor": "duration_predictor"}, "Brisk": {"duration_predictor": "duration_predictor_brisk"}}})"},
+        {"a block that is no object", R"("brisk")"}};
+    auto opens = [&](const Json& files) {
+        const FakeBundle bundle(files);
+        try {
+            fake_engine(bundle, files);
+        } catch (const std::invalid_argument&) {
+            return false;
+        }
+        return true;
+    };
+    for (const auto& [what, text] : broken) {
+        expect(!opens(with_timing_styles(marked, Json::parse(text), {"duration_predictor_brisk"})), "timing styles with " + what + " are refused");
+    }
+    expect(!opens(with_timing_styles(marked, block, {})), "a timing style whose graph the bundle lacks is refused");
+    {
+        Json files = with_timing_styles(marked, block, {"duration_predictor_brisk"});
+        Json manifest = files.get("manifest.json"), components = manifest.get("components"), graph = components.get("duration_predictor_brisk");
+        graph.set("inputs", components.get("vocoder").get("inputs"));
+        components.set("duration_predictor_brisk", graph);
+        manifest.set("components", components);
+        files.set("manifest.json", manifest);
+        expect(!opens(files), "a timing style's graph takes the duration graph's inputs");
+    }
+    expect(opens(with_timing_styles(marked, Json::parse(R"({"default": "steady", "styles": {"steady": {"duration_predictor": "duration_predictor"}}})"), {})),
+           "one style, the default, is a whole block");
+}
+
 // Non-verbal marks against the Python runtime on the fake bundle of tests/test_v5_3.py (generate_fixtures.v5_3_cases): the
 // frames and events of marked phones, the bundles the contract refuses, the marks in the phones, and what speech gives the
 // graphs (the duration graph's pace slot among it).
@@ -2477,6 +2748,7 @@ void v5_3_suite(const Json& fixture) {
         }
         expect(same, name + ": " + std::to_string(spoken.size()) + " targets, expected " + std::to_string(want.size()) + ": " + got);
     }
+    timing_styles_checks(fixture);
 }
 
 }  // namespace

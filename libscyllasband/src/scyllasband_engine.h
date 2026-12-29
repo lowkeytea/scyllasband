@@ -236,6 +236,8 @@ struct SentenceRequest {
     // Whether the bundle's creak rule is applied to this target's sampled contour (spoken targets of a bundle that declares
     // one); unset: the bundle's default.
     std::optional<bool> creak_rule;
+    // The timing style that predicts the durations when none are given (Engine::timing_style); empty: the bundle's default.
+    std::string timing_style;
 };
 
 // How latents are decoded to a waveform.
@@ -302,6 +304,15 @@ public:
     const std::optional<CreakRule>& creak_rule() const { return creak_; }
     // The bundle's edge-silence rule (controls.edge_silence), where it declares one.
     const std::optional<EdgeSilence>& edge_silence_rule() const { return edge_silence_; }
+    // The bundle's timing styles (controls.timing_styles) as {style, its duration graph}, in the manifest's order, and its
+    // default style; none and "" on a bundle that declares none. A style is one duration graph: every other graph is the
+    // same for all styles.
+    const std::vector<std::pair<std::string, std::string>>& timing_styles() const { return timing_styles_; }
+    const std::string& default_timing_style() const { return timing_default_; }
+    // {style, its duration graph} for the timing style a request names. "" or "default" is the bundle's default style: its
+    // name and the duration_predictor graph ("" for the name on a bundle that declares no timing styles). Any other name
+    // must be a style the bundle declares.
+    std::pair<std::string, std::string> timing_style(const std::string& name) const;
     void set_decoder_noise(DecoderNoiseFn source) { decoder_noise_ = std::move(source); }
     // The spoken row of the style table (0 when the bundle has no table).
     int64_t spoken_mode() const { return spoken_mode_; }
@@ -372,8 +383,9 @@ public:
     std::vector<int64_t> context_ids(const std::vector<std::string>& phones) const;
 
     // Frames per phone of the target. `style` (v5): the style row fed to the duration graph; the spoken row by default.
+    // `timing_style`: the timing style whose duration graph predicts them (timing_style()); empty: the bundle's default.
     std::vector<int> durations(const Sentence& sentence, int64_t voice, int64_t language, const DeliveryTensors& delivery, double speed,
-                               std::optional<int64_t> style = std::nullopt);
+                               std::optional<int64_t> style = std::nullopt, const std::string& timing_style = {});
     // Latents for one target. With `request.sung`, the score's melody (and mode and guidance) replaces the pitch predictor,
     // and the noise function's pitch rows are unused.
     SentenceResult synthesize_sentence(const Sentence& sentence, const SentenceRequest& request);
@@ -502,6 +514,8 @@ private:
     double f0_sung_hz_ = 440.0, f0_sung_scale_ = 24.0, f0_sung_center_ = 60.0;
     std::optional<CreakRule> creak_;
     std::optional<EdgeSilence> edge_silence_;
+    std::vector<std::pair<std::string, std::string>> timing_styles_;  // controls.timing_styles: {style, its duration graph}
+    std::string timing_default_;
     bool sung_pitch_graphs_ = false;
     int sung_pitch_steps_ = 8;
     bool sung_pitch_heun_ = true;

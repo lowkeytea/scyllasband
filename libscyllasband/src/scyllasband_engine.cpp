@@ -281,6 +281,37 @@ double elapsed_ms(std::chrono::steady_clock::time_point start) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
 }
 
+const std::string kTimingGraph = "duration_predictor";  // the duration graph: the default timing style's
+const std::string kDefaultTiming = "default";           // what a request says for the bundle's default timing style
+
+// controls.timing_styles, where a bundle declares it: {style, its duration graph} in the manifest's order, and the default
+// style in `fallback`; nothing and "" for a bundle with one timing. A style's name is lower case and not "default", and the
+// default style's graph is duration_predictor: what a runtime that does not read the key runs.
+std::vector<std::pair<std::string, std::string>> declared_timing_styles(const Json& controls, std::string* fallback) {
+    std::vector<std::pair<std::string, std::string>> styles;
+    fallback->clear();
+    const Json& block = controls.get("timing_styles");
+    if (block.is_null()) return styles;
+    bool well_formed = block.is_object() && block.get("styles").is_object() && block.get("styles").size() > 0 && block.get("default").is_string() &&
+                       (!block.has("component") || block.get("component").str() == kTimingGraph);
+    bool has_default = false;
+    if (well_formed) {
+        for (const auto& [name, spec] : block.get("styles").items()) {
+            const std::string graph = spec.get(kTimingGraph).str();
+            well_formed = well_formed && !name.empty() && name != kDefaultTiming && !graph.empty() &&
+                          name == unicode::encode(unicode::lower(unicode::strip(unicode::decode(name))));
+            has_default = has_default || (name == block.get("default").str() && graph == kTimingGraph);
+            styles.emplace_back(name, graph);
+        }
+    }
+    if (!well_formed || !has_default) {
+        throw std::invalid_argument("Bundle controls.timing_styles must give styles {name: {duration_predictor: component}} under lower-case "
+                                    "names other than 'default', and a default among them whose graph is duration_predictor");
+    }
+    *fallback = block.get("default").str();
+    return styles;
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -549,6 +580,9 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
                                            b.get("pitch_context_encoder").str()});
     }
     std::sort(span_buckets_.begin(), span_buckets_.end(), [](const SpanBucket& a, const SpanBucket& b) { return a.phones < b.phones; });
+    // Optional (controls.timing_styles): the bundle's timing styles and its default (timing_style()). Without the key the
+    // bundle has one timing, the duration_predictor graph.
+    timing_styles_ = declared_timing_styles(controls, &timing_default_);
     const Json& delivery = controls.get("delivery");
     z_scale_ = delivery.get("z_scale").num(5.0);
     z_limit_ = delivery.get("z_limit").num(2.5);
@@ -728,6 +762,9 @@ void Engine::validate() const {
         if (!b.get("vector_context_encoder").str().empty()) expected.emplace_back(b.get("vector_context_encoder").str(), &kContextInputs);
         if (!b.get("pitch_context_encoder").str().empty()) expected.emplace_back(b.get("pitch_context_encoder").str(), &kContextInputs);
     }
+    // A timing style's graph (controls.timing_styles) is a duration graph: its inputs, and an artifact for this backend.
+    std::string default_timing;
+    for (const auto& [style, graph] : declared_timing_styles(controls, &default_timing)) expected.emplace_back(graph, &duration_inputs);
     const Json& components = manifest_.get("components");
     const std::string backend = backend_->name();
     for (const auto& [name, inputs] : expected) {
@@ -1261,6 +1298,21 @@ std::pair<int64_t, bool> Engine::speech_style(const std::string& style) const {
     return {singing_.mode_ids.at(name), uncontrolled_styles_.count(name) == 0};
 }
 
+std::pair<std::string, std::string> Engine::timing_style(const std::string& name) const {
+    const std::string value = unicode::encode(unicode::lower(unicode::strip(unicode::decode(name))));
+    if (value.empty() || value == kDefaultTiming) return {timing_default_, kTimingGraph};
+    if (timing_styles_.empty()) {
+        throw std::invalid_argument("This bundle times speech one way: it declares no timing styles (controls.timing_styles), so timing style '" +
+                                    value + "' cannot be asked for");
+    }
+    std::string list;
+    for (const auto& [style, graph] : timing_styles_) {
+        if (style == value) return {style, graph};
+        list += (list.empty() ? "" : ", ") + style;
+    }
+    throw std::invalid_argument("Unknown timing style '" + value + "'; this bundle has " + list + " (default: " + timing_default_ + ")");
+}
+
 std::vector<int64_t> Engine::context_ids(const std::vector<std::string>& phones) const {
     std::vector<int64_t> out;
     for (const std::string& phone : phones) {
@@ -1312,7 +1364,7 @@ const std::vector<float>& Engine::identity(int64_t voice_row) const {
 }
 
 std::vector<int> Engine::durations(const Sentence& sentence, int64_t voice, int64_t language, const DeliveryTensors& delivery, double speed,
-                                   std::optional<int64_t> style) {
+                                   std::optional<int64_t> style, const std::string& timing_style) {
     std::vector<int64_t> target;
     for (const std::string& phone : sentence.phones) target.push_back(phone_to_id_.at(phone));
     if (target.size() > span_width_) {
@@ -1323,7 +1375,11 @@ std::vector<int> Engine::durations(const Sentence& sentence, int64_t voice, int6
                                 sentence.before_ids.end());
     std::vector<int64_t> after(sentence.after_ids.begin(), sentence.after_ids.begin() + static_cast<std::ptrdiff_t>(std::min(sentence.after_ids.size(), context_phones_)));
     auto [span, segments] = balanced_context(before, target, after, span_width_);
-    const SpanBucket* narrow = span_bucket(span.size());
+    // The narrower duration graphs a bundle may list (controls.span_buckets) are the default timing style's. Another style
+    // has the one graph the bundle names for it, which runs at the full span width for every span: padding is masked and
+    // positions are absolute, so that gives the values a narrower graph of the style would.
+    const std::string timing_graph = this->timing_style(timing_style).second;
+    const SpanBucket* narrow = timing_graph == kTimingGraph ? span_bucket(span.size()) : nullptr;
     const std::size_t padded = narrow ? static_cast<std::size_t>(narrow->phones) : span_width_;
     const int64_t width = static_cast<int64_t>(padded);
     std::vector<int64_t> ids = pad(span, padded), segs = pad(segments, padded);
@@ -1341,7 +1397,7 @@ std::vector<int> Engine::durations(const Sentence& sentence, int64_t voice, int6
         duration_inputs.push_back(view(DType::f32, {1, identity_dim_}, identity(voice).data()));
         duration_inputs.push_back(view(DType::i64, {1}, &style_id));
     }
-    GraphOutput frames = run(narrow && !narrow->duration.empty() ? narrow->duration : std::string("duration_predictor"), duration_inputs);
+    GraphOutput frames = run(narrow && !narrow->duration.empty() ? narrow->duration : timing_graph, duration_inputs);
     std::size_t offset = static_cast<std::size_t>(std::count(segments.begin(), segments.end(), int64_t{0}));
     std::vector<float> predicted(frames.values.begin() + static_cast<std::ptrdiff_t>(offset),
                                  frames.values.begin() + static_cast<std::ptrdiff_t>(offset + target.size()));
@@ -1369,7 +1425,8 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
     int64_t mode_id = sung ? sung->mode : request.mode.value_or(spoken_mode_);
     const double guidance = sung ? sung->guidance : 1.0;
     if (mode_id != 0 && !feeds_delivery_mode_) throw std::invalid_argument("This bundle has no delivery modes (a v3 bundle); singing needs a v4 bundle");
-    std::vector<int> durations = forced_durations ? *forced_durations : this->durations(sentence, voice_id, language_id, delivery, speed, mode_id);
+    std::vector<int> durations = forced_durations ? *forced_durations
+                                                  : this->durations(sentence, voice_id, language_id, delivery, speed, mode_id, request.timing_style);
     if (durations.size() != sentence.phones.size()) throw std::invalid_argument("Durations must match the phones");
     int64_t length = 0;
     for (int frames : durations) length += frames;
