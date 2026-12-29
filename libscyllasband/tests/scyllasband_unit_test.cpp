@@ -201,6 +201,10 @@ struct FakeCall {
     float identity = 0.0f;
     bool contour_zero = false;  // v5_2 flow calls: the contour input was all zero
     std::vector<float> f0;      // decoder calls that take pitch: the block pitch fed
+    std::vector<float> noise;   // pitch calls: the noise input [2, bucket frames]
+    int64_t frames = 0;         // pitch calls: the target's frames (the mask)
+    float pitch_time = -1.0f;   // pitch calls: the time input
+    double noise_sum = 0.0;     // flow calls: the sum of the noise input
 };
 
 class FakeGraph : public Graph {
@@ -245,6 +249,17 @@ public:
                 for (int64_t dim : melody.shape) values *= static_cast<std::size_t>(dim);
                 const float* data = static_cast<const float*>(melody.data);
                 call.melody_zero = std::all_of(data, data + values, [](float v) { return v == 0.0f; });
+            }
+            if (pitch) {
+                const float* noise = static_cast<const float*>(first.data);
+                call.noise.assign(noise, noise + count);
+                const uint8_t* mask = static_cast<const uint8_t*>(inputs[7].data);
+                call.frames = std::count_if(mask, mask + first.shape.back(), [](uint8_t value) { return value != 0; });
+                call.pitch_time = *static_cast<const float*>(inputs[1].data);
+            }
+            if (flow) {
+                const float* noise = static_cast<const float*>(first.data);
+                for (std::size_t i = 0; i < count; ++i) call.noise_sum += noise[i];
             }
             if (name_.rfind("vocoder", 0) == 0 && inputs.size() == 4) {
                 const float* f0 = static_cast<const float*>(inputs[2].data);
@@ -2290,6 +2305,66 @@ void v5_3_suite(const Json& fixture) {
         }
         expect(slots, name + ": the pace slot of each graph");
     }
+    // The pitch graph's start noise (controls.pitch.start_noise): the rule on its own, then on the targets of a request.
+    const Json& start = fixture.get("start_noise");
+    for (const Json& c : start.get("rows").elements()) {
+        std::vector<float> row = floats(c.get("row"));
+        const std::vector<float> expected = floats(c.get("expected"));
+        shape_start_noise(row.data(), row.size(), c.get("scale").num(), c.get("limit").num());
+        bool same = row.size() == expected.size();
+        for (std::size_t t = 0; same && t < row.size(); ++t) same = std::abs(row[t] - expected[t]) <= 1e-6f;
+        expect(same, "start noise of " + std::to_string(row.size()) + " frames at scale " + c.get("scale").dump() + ", limit " + c.get("limit").dump());
+    }
+    {
+        std::vector<float> row = {0.5f, -1.25f, 2.0f}, kept = row;
+        shape_start_noise(row.data(), row.size(), 1.0, 2.0);
+        shape_start_noise(row.data(), row.size(), 0.5, 0.0);
+        shape_start_noise(row.data(), 0, 0.5, 2.0);
+        expect(row == kept, "a scale of one, no slow cosine or no frame leaves the row untouched");
+    }
+    for (const std::string& name : strings(start.get("refused"))) {
+        bool refused = false;
+        try {
+            open(name);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect(refused, "a bundle with the key of " + name + " is refused");
+    }
+    auto spoken = [&](const std::string& bundle, std::vector<FakeCall>* log) {
+        auto engine = open(bundle, log);
+        SynthesisOptions options;
+        options.steps = 1;
+        options.seed = 5;
+        std::vector<float> audio;
+        const Plan plan = plan_records(*engine, start.get("records"));
+        log->clear();
+        synthesize_plan_stream(*engine, plan, options, [&](const StreamEvent& event) {
+            if (event.type == StreamEvent::kAudio) audio.insert(audio.end(), event.audio->begin(), event.audio->end());
+            return true;
+        });
+        return audio;
+    };
+    std::vector<FakeCall> plain, one, half;
+    const std::vector<float> plain_audio = spoken("start_plain", &plain), one_audio = spoken("start_one", &one), half_audio = spoken("start_half", &half);
+    bool as_before = plain_audio == one_audio && plain.size() == one.size();
+    for (std::size_t i = 0; as_before && i < plain.size(); ++i) {
+        as_before = plain[i].name == one[i].name && plain[i].noise == one[i].noise && plain[i].noise_sum == one[i].noise_sum && plain[i].f0 == one[i].f0;
+    }
+    expect(as_before && !plain_audio.empty(), "a start-noise scale of one speaks as a bundle without the key");
+    const double scale = start.get("slow_scale").num(), seconds = start.get("slow_seconds").num();
+    bool shaped = plain.size() == half.size() && plain_audio.size() == half_audio.size() && plain_audio != half_audio;
+    int targets = 0;
+    for (std::size_t i = 0; shaped && i < plain.size(); ++i) {
+        shaped = plain[i].name == half[i].name && plain[i].frames == half[i].frames && plain[i].noise_sum == half[i].noise_sum;
+        if (!shaped || plain[i].pitch_time != 0.0f) continue;   // the first call of a target's pitch graph: its start noise
+        std::vector<float> want = plain[i].noise;
+        shape_start_noise(want.data(), static_cast<std::size_t>(plain[i].frames), scale, 2.0 * static_cast<double>(plain[i].frames) * 512 / 24000 / seconds);
+        shaped = half[i].noise == want && half[i].noise != plain[i].noise;   // the pitch row's frames alone: voicing and padding as drawn
+        ++targets;
+    }
+    expect(shaped && targets > 2, "each spoken target starts from its own shaped pitch row, and the flow from the noise as drawn (" +
+                                      std::to_string(targets) + " targets)");
 }
 
 }  // namespace

@@ -110,6 +110,23 @@ std::pair<int64_t, int64_t> edge_silence(std::vector<float>& audio, const std::v
     return {lead_samples, tail_samples};
 }
 
+void shape_start_noise(float* row, std::size_t frames, double slow_scale, double limit) {
+    if (frames == 0 || slow_scale == 1.0 || !(limit > 0.0)) return;
+    const double count = static_cast<double>(frames), pi = 3.14159265358979323846;
+    const std::size_t slow = static_cast<std::size_t>(std::min(count, std::ceil(limit)));
+    std::vector<double> values(row, row + frames), slow_part(frames, 0.0), cosine(frames);
+    for (std::size_t k = 0; k < slow; ++k) {
+        const double norm = std::sqrt((k == 0 ? 1.0 : 2.0) / count);
+        double part = 0.0;
+        for (std::size_t t = 0; t < frames; ++t) {
+            cosine[t] = norm * std::cos(pi * (2.0 * static_cast<double>(t) + 1.0) * static_cast<double>(k) / (2.0 * count));
+            part += values[t] * cosine[t];
+        }
+        for (std::size_t t = 0; t < frames; ++t) slow_part[t] += part * cosine[t];
+    }
+    for (std::size_t t = 0; t < frames; ++t) row[t] = static_cast<float>(values[t] - (1.0 - slow_scale) * slow_part[t]);
+}
+
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
                        const CreakRule& rule, double scale, double center, double voiced_threshold, std::optional<bool> applies) {
     const std::size_t T = contour.size() / 2;
@@ -570,6 +587,18 @@ Engine::Engine(const BackendOptions& options, std::unique_ptr<Backend> backend) 
     pitch_context_ = pitch.get("context_encoder").str("pitch_context_encoder");
     pitch_sampler_ = unicode::encode(unicode::lower(unicode::decode(pitch.get("sampler").get("default").str("euler"))));
     pitch_steps_ = static_cast<int>(pitch.get("steps").get("default").integer(4));
+    // Optional (controls.pitch.start_noise {slow_scale, slow_seconds}): the pitch row of the pitch graph's start noise has its
+    // parts slower than slow_seconds multiplied by slow_scale for each spoken target (shape_start_noise).
+    const Json& start_noise = pitch.get("start_noise");
+    if (!start_noise.is_null()) {
+        const double scale = start_noise.get("slow_scale").num(-1.0), seconds = start_noise.get("slow_seconds").num(0.0);
+        if (!start_noise.is_object() || !start_noise.get("slow_scale").is_number() || !start_noise.get("slow_seconds").is_number() ||
+            !(scale >= 0.0) || !(seconds > 0.0) || !std::isfinite(scale) || !std::isfinite(seconds)) {
+            throw std::invalid_argument("Bundle controls.pitch.start_noise must give slow_scale (0 or more) and slow_seconds (above 0)");
+        }
+        pitch_start_scale_ = scale;
+        pitch_start_seconds_ = seconds;
+    }
     for (const auto& [voice_id, edges] : pitch.get("edges").items()) {
         pitch_edges_[voice_id] = {edges.elements().at(0).num(), edges.elements().at(1).num()};
     }
@@ -1370,6 +1399,10 @@ SentenceResult Engine::synthesize_sentence(const Sentence& sentence, const Sente
     } else {
     std::vector<float> c(2 * F, 0.0f), c_probe(2 * F);
     for (std::size_t r = 0; r < 2; ++r) std::copy_n(pitch_noise.begin() + static_cast<std::ptrdiff_t>(r * L), L, c.begin() + static_cast<std::ptrdiff_t>(r * F));
+    if (pitch_start_scale_ != 1.0) {  // the bundle's own start for the pitch row: drawn or given, the noise is the same
+        shape_start_noise(c.data(), L, pitch_start_scale_,
+                          2.0 * static_cast<double>(length) * latent_hop_ / sample_rate_ / pitch_start_seconds_);
+    }
     float pitch_time = 0.0f;
     auto pitch_velocity = [&](const std::vector<float>& state, float time) {
         pitch_time = time;

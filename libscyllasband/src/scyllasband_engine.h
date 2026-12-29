@@ -137,6 +137,13 @@ inline constexpr int kPitchLevelEdgeFrames = 4, kPitchLevelMinFrames = 10;
 double sung_pitch_offset(std::vector<double>& offset, const float* voicing, const std::vector<float>& melody, const std::vector<float>& base,
                          double follow, bool level, double scale, double glide_frames);
 
+// The pitch row of the noise a spoken target's pitch graph starts from, with its slow part scaled
+// (controls.pitch.start_noise). The row is taken apart into `frames` cosines over the target's frames (the orthonormal
+// DCT-II, cosine k = cos(pi (2 t + 1) k / (2 frames))); the cosines with k below `limit` are multiplied by `slow_scale` and
+// the row is put together again. limit = 2 x frames x (seconds per frame) / slow_seconds, so those are the parts that
+// change more slowly than once in slow_seconds. A scale of 1, or no cosine below the limit, leaves the row untouched.
+void shape_start_noise(float* row, std::size_t frames, double slow_scale, double limit);
+
 // Applies the rule to one sampled contour [2, frames] (pitch line, voicing channel; row-major), before any pitch shift.
 // `applies`: true or false decides the rule in place of the median test (the voice's entry under `rule.voices`).
 CreakRecord creak_trim(std::vector<float>& contour, const std::vector<std::string>& phones, const std::vector<int>& durations,
@@ -461,6 +468,7 @@ private:
     std::map<std::string, std::pair<double, double>> pitch_edges_;
     std::string pitch_context_ = "pitch_context_encoder", pitch_sampler_ = "euler";
     int pitch_steps_ = 4;
+    double pitch_start_scale_ = 1.0, pitch_start_seconds_ = 1.0;  // controls.pitch.start_noise; a scale of 1: the noise as drawn
     // v4: delivery modes, singing settings and decoders.
     std::string graph_contract_;
     bool feeds_delivery_mode_ = false;

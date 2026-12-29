@@ -7,8 +7,9 @@ Long text is spoken as targets of 64 to 420 latent frames cut by :mod:`scyllasba
 2. the duration graph predicts frames for every span position; the target slice is rounded to integer frames, with
    pauses scaled by the requested pace (``controls.pace_pauses``);
 3. per-frame phone ids and text events are built (:mod:`scyllasband.events`);
-4. the pitch predictor integrates noise to a pitch and voicing contour for those frames; the requested pitch shift is
-   added and the voice's soft limit applied (``controls.pitch``), giving the flow's melody input;
+4. the pitch predictor integrates noise to a pitch and voicing contour for those frames (a bundle may scale the slow
+   part of that noise's pitch row first, ``controls.pitch.start_noise``, :func:`shape_start_noise`); the requested pitch
+   shift is added and the voice's soft limit applied (``controls.pitch``), giving the flow's melody input;
 5. the flow integrates noise to latents in the smallest fitting fixed-shape bucket, conditioned on the span, the melody
    and the last 96 latent frames already spoken (right-aligned prefix);
 6. the vocoder decodes the target's latents with up to 48 frames of the preceding latents as left context, so
@@ -238,6 +239,27 @@ def statement_end_stretch(phones: Sequence[str], durations: Sequence[int], sonor
             held[index] = bool(sonorant[index])
             index -= 1
     return held
+
+
+def shape_start_noise(noise: np.ndarray, slow_scale: float, limit: float) -> np.ndarray:
+    """The pitch predictor's start noise [2, T] (pitch row, voicing row) for one spoken target, with the slow part of its
+    pitch row scaled (``controls.pitch.start_noise``). The pitch row is taken apart into T cosines over the target's frames
+    (the orthonormal DCT-II, cosine k = cos(pi (2 t + 1) k / (2 T))); the cosines with k below ``limit`` are multiplied by
+    ``slow_scale`` and the row is put together again. ``limit`` = 2 x T x (seconds per frame) / slow_seconds, so those are
+    the parts of the row that change more slowly than once in ``slow_seconds``. The faster parts and the voicing row are kept
+    as drawn, no value is drawn or dropped, and the result is a copy: ``noise`` itself is left alone."""
+    out = np.array(noise, np.float32)
+    count = int(out.shape[-1])
+    slow = min(count, int(np.ceil(limit))) if limit > 0.0 else 0
+    if slow <= 0 or slow_scale == 1.0:
+        return out
+    k = np.arange(slow, dtype=np.float64)[:, None]
+    t = np.arange(count, dtype=np.float64)[None, :]
+    basis = np.cos(np.pi * (2.0 * t + 1.0) * k / (2.0 * count)) * np.sqrt(2.0 / count)
+    basis[0] = np.sqrt(1.0 / count)
+    row = out[0].astype(np.float64)
+    out[0] = row - (1.0 - float(slow_scale)) * (basis.T @ (basis @ row))
+    return out
 
 
 def creak_trim(contour: np.ndarray, phones: Sequence[str], durations: Sequence[int], *, target: float, min_median_st: float,
@@ -612,6 +634,15 @@ class Engine:
         self.pitch_sampler = str(self.pitch.get("sampler", {}).get("default", "euler")).lower()
         self.pitch_steps = int(self.pitch.get("steps", {}).get("default", 4))
         self.pitch_context = str(self.pitch.get("context_encoder", "pitch_context_encoder"))
+        # Optional (controls.pitch.start_noise {slow_scale, slow_seconds}): the pitch row of the pitch predictor's start noise
+        # has its parts slower than slow_seconds multiplied by slow_scale for each spoken target (shape_start_noise). Without
+        # the key, or at a scale of 1, the noise is used as drawn.
+        start = self.pitch.get("start_noise")
+        start = start if isinstance(start, Mapping) else {}
+        self.pitch_start_scale = _number(start.get("slow_scale"), 1.0)
+        self.pitch_start_seconds = _number(start.get("slow_seconds"), 1.0)
+        if not (self.pitch_start_scale >= 0.0 and 0.0 < self.pitch_start_seconds < float("inf")):
+            raise ValueError("Bundle controls.pitch.start_noise must give slow_scale (0 or more) and slow_seconds (above 0)")
         self.bits = modifier_bits(self.phone_to_id)
         # Optional (controls.nonverbal_marks): where the manifest states the marks' modifier bits, they are the vocabulary's.
         for key in ("marker", "long"):
@@ -1099,7 +1130,12 @@ class Engine:
                         pitch_prefix_used = int(tail.shape[-1])
                 pitch_feeds.update(prefix_latents=contour_prefix, prefix_mask=contour_mask)
                 pitch_feeds[DELIVERY_MODE_INPUT] = _scalar(mode_id)
-            sampled = self._integrate(self.pitch_graphs[frames], np.asarray(pitch_noise, np.float32).reshape(2, length), frames, mask,
+            start = np.asarray(pitch_noise, np.float32).reshape(2, length)
+            if self.pitch_start_scale != 1.0:   # the bundle's own start for the pitch row; drawn or given, the noise is the same
+                audio = self.manifest.get("audio") or {}
+                start = shape_start_noise(start, self.pitch_start_scale, 2.0 * length * audio.get("latent_hop_length", 512)
+                                          / audio.get("sample_rate", 24000) / self.pitch_start_seconds)
+            sampled = self._integrate(self.pitch_graphs[frames], start, frames, mask,
                                       pitch_feeds, int(pitch_steps or self.pitch_steps),
                                       str(pitch_sampler or self.pitch_sampler).lower() == "heun")
             if self.creak_rule is not None and mode_id in self.creak_rows and (self.creak_default if creak_rule is None else creak_rule):

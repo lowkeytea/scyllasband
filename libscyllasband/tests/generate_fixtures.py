@@ -1103,8 +1103,30 @@ def v5_3_cases(rng: random.Random) -> dict:
                 row.update(pace_present=bool(call["delivery_present"][0, 1]), pace=float(call["delivery_values"][0, 1]))
         case.update(targets=targets, calls=calls)
         streams.append(case)
+    # The pitch graph's start noise (controls.pitch.start_noise, tests/test_start_noise.py): the rule on rows of several
+    # lengths, bundles without the key, with it at a half and at one, and two with a key the runtime refuses. Drawn last, so
+    # the cases above keep their values.
+    from scyllasband.engine import shape_start_noise
+    numbers = lambda values: [float(v) for v in np.asarray(values, np.float32).reshape(-1)]  # noqa: E731
+    start_rows = []
+    for count in (1, 2, 3, 7, 24, 47, 375):
+        for scale, seconds in ((0.5, 1.0), (0.0, 0.25), (2.0, 0.1)):
+            noise = np.asarray([[rng.gauss(0.0, 1.0) for _ in range(count)], [0.0] * count], np.float32)
+            limit = 2.0 * count * 512 / 24000 / seconds
+            start_rows.append(dict(row=numbers(noise[0]), scale=scale, limit=limit, expected=numbers(shape_start_noise(noise, scale, limit)[0])))
+    pitch = dict(engine_of("marked", **variants["marked"])[0].pitch)
+    key = dict(slow_scale=0.5, slow_seconds=0.1)
+    engine_of("start_plain", **quiet, **fakes.PASSAGE)
+    engine_of("start_half", **quiet, **fakes.PASSAGE, pitch=dict(pitch, start_noise=key))
+    engine_of("start_one", **quiet, **fakes.PASSAGE, pitch=dict(pitch, start_noise=dict(key, slow_scale=1.0)))
+    start_refused = []
+    for name, broken in (("start_negative", dict(key, slow_scale=-0.5)), ("start_no_seconds", dict(slow_scale=0.5))):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundles[name] = _bundle_files(fakes._bundle(Path(tmp), pitch=dict(pitch, start_noise=broken), **quiet, **fakes.PASSAGE))
+        start_refused.append(name)
+    start_noise = dict(rows=start_rows, records=text("hello bob wow. oh wow hello bob. bob wow hello."), refused=start_refused, **key)
     return dict(events=dict(token_to_id=ids, cases=events), durations=dict(cases=durations), bundles=bundles, refused=refused, phonemize=phonemize,
-                streams=streams, bits={mark: bits[mark], long: bits[long]})
+                streams=streams, bits={mark: bits[mark], long: bits[long]}, start_noise=start_noise)
 
 
 def rng_array(rng: random.Random, count: int, low: float, high: float) -> np.ndarray:

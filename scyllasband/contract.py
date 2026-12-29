@@ -28,6 +28,10 @@ Five graph contracts are accepted:
     of each of those tokens keep their sampled flags, and the rule measures and shortens the remaining vowel and sonorant
     frames only; ``applies`` {by: "voice", voices: [...]}: the rule runs for the voices listed and for no other, in place
     of the ``min_median_st`` test;
+  - ``controls.pitch.start_noise`` {slow_scale, slow_seconds}: for each spoken target, the pitch row of the noise the pitch
+    graph starts from has its parts slower than ``slow_seconds`` multiplied by ``slow_scale`` (0 or more; 1 or no key: the
+    noise as drawn). The voicing row, the flow's and the decoder's noise, and a target sung from a score are as before, and
+    a seed gives the same take every time;
   - ``controls.edge_silence`` {default, styles, ramp_samples}: in those styles the audio before a request's first
     sounding phone and after its last one is faded to silence; a request can turn it on or off;
   - ``controls.delivery.duration_pace_default`` {mode: "absent"}: when the pace of a request is 0, the duration graph
@@ -68,6 +72,7 @@ bundle runs exactly as before (the mode input is never fed); a v4 bundle is alwa
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -212,9 +217,22 @@ def validate_bundle_layout(bundle_dir: str | Path) -> dict[str, Any]:
     voices = manifest.get("voices") or []
     if not voices or any(not v.get("languages") for v in voices):
         raise BundleError("Bundle voices must each declare their languages")
+    _validate_start_noise(controls)
     return dict(bundle_dir=str(bundle_dir), backends=backends, voices=[v["id"] for v in voices],
                 buckets=sorted(int(b["latent_frames"]) for b in buckets), release=_release(controls), graph_contract=graph_contract,
                 singing=bool((controls.get("delivery_modes") or {}).get("enabled")))
+
+
+def _validate_start_noise(controls: Mapping[str, Any]) -> None:
+    """``controls.pitch.start_noise``, where a bundle declares it: both of its numbers, in their ranges."""
+    pitch = controls.get("pitch")
+    start = pitch.get("start_noise") if isinstance(pitch, Mapping) else None
+    if start is None:
+        return
+    number = lambda value: isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)   # noqa: E731
+    if (not isinstance(start, Mapping) or not number(start.get("slow_scale")) or not number(start.get("slow_seconds"))
+            or start["slow_scale"] < 0.0 or start["slow_seconds"] <= 0.0):
+        raise BundleError("Bundle controls.pitch.start_noise must give slow_scale (0 or more) and slow_seconds (above 0)")
 
 
 def _validate_v5(bundle_dir: Path, manifest: Mapping[str, Any]) -> None:
