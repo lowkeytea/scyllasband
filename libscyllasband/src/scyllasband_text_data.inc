@@ -321,7 +321,7 @@ R"json(      "adrian": "ˈeɪdɹiən", "alfredo": "ælfɹˈeɪdoʊ", "alton": "�
       "reynolds": "ɹˈɛnəldz", "romero": "ɹɑːmˈɛɹoʊ", "roosevelt": "ɹˈoʊzəvˌɛlt", "rosario": "ɹoʊzˈɑːɹɹɪˌoʊ",
       "sara": "sˈɛɹə", "wang": "wˈæŋɡ", "aragon": "ˈæɹəɡən",
       "th'": "ð", "t'": "t", "w'en": "wˈɛn", "w'at": "wˌʌt", "w'ite": "wˈaɪt", "w'y": "wˈaɪ", "w'ile": "wˈaɪl",
-      "w'ar": "wˈɑːɹ", "w'ars": "wˈɑːɹz", "w'are": "wˈɛɹ", "w'ave": "wˈeɪv", "sw'ar": "swˈɑːɹ", "br'er": "bɹˈɛɹ",
+      "w'ar": "wˈɑːɹ", "w'ars": "wˈɑːɹz", "w'are": "wˈɛɹ", "w'ave": "wˈeɪv", "sw'ar": "swˈɑːɹ", "br'er": "bɹˈaɪɚ",
       "sae": "sˈeɪ", "sh'd": "ʃˈʊd", "f'r": "fɚ", "'ll": "l", "c'mon": "kəmˈɑːn", "d'you": "dʒuː", "d'ye": "djə",
       "s'pose": "spˈoʊz", "m'lord": "mɪlˈɔːɹd", "m'lady": "mɪlˈeɪdi", "o'er": "ˈoːɹ",
       "hmm": "həm", "mhm": "m̩ːhˈm̩ː", "uhhuh": "ˈʌ̃hʌ̃", "shh": "ʃːʃː", "uh": "ˈʌ", "um": "ˈʌm", "huh": "hˈʌ", "heh": "hˈɛh"},
@@ -353,7 +353,7 @@ R"json(      "aaron": "ˈeəɹən", "abraham": "ˈeɪbɹəhˌam", "adrian": "ˈe
       "romero": "ɹɒmˈeəɹəʊ", "roosevelt": "ɹˈəʊzəvˌɛlt", "rosario": "ɹəʊzˈɑːɹɪˌəʊ", "stan": "stˈan",
       "ventura": "vɛntˈʊəɹə", "desiree": "dˌɛzəɹˈeɪ", "désirée": "dˌɛzəɹˈeɪ",
       "th'": "ð", "t'": "t", "w'en": "wˈɛn", "w'at": "wˌɒt", "w'ite": "wˈaɪt", "w'y": "wˈaɪ", "w'ile": "wˈaɪl",
-      "w'ar": "wˈɑː", "w'ars": "wˈɑːz", "w'are": "wˈeə", "w'ave": "wˈeɪv", "sw'ar": "swˈɑː", "br'er": "bɹˈeə",
+      "w'ar": "wˈɑː", "w'ars": "wˈɑːz", "w'are": "wˈeə", "w'ave": "wˈeɪv", "sw'ar": "swˈɑː", "br'er": "bɹˈaɪə",
       "sae": "sˈeɪ", "sh'd": "ʃˈʊd", "f'r": "fə", "'ll": "l", "c'mon": "kəmˈɒn", "d'you": "dʒuː", "d'ye": "djə",
       "s'pose": "spˈəʊz", "m'lord": "mɪlˈɔːd", "m'lady": "mɪlˈeɪdi", "o'er": "ˈɔː",
       "hmm": "həm", "mhm": "m̩ːhˈm̩ː", "uhhuh": "ˈʌ̃hʌ̃", "shh": "ʃːʃː", "uh": "ˈʌ", "um": "ˈʌm", "huh": "hˈʌ", "heh": "hˈɛh"}

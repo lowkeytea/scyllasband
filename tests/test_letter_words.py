@@ -50,6 +50,7 @@ class ElidedPrefixTest(unittest.TestCase):
             self.assertEqual(lexicon.lookup("t'", dialect, initialisms=True), ("t",))
             self.assertEqual("".join(lexicon.lookup("W'en", dialect, initialisms=True)), "wˈɛn")
             self.assertEqual(lexicon.lookup("'ll", dialect, initialisms=True), ("l",))
+            self.assertEqual("".join(lexicon.lookup("Br'er", dialect, initialisms=True)), {"en_us": "bɹˈaɪɚ", "en_gb": "bɹˈaɪə"}[dialect])
             self.assertEqual({"th'", "t'", "o'er"} - set(WORDS[dialect]), set())
 
 
